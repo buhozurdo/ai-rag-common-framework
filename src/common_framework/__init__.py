@@ -67,6 +67,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "LLMFactory": ("common_framework.core.llm", "LLMFactory"),
     "Role": ("common_framework.core.llm", "Role"),
     "TokenUsage": ("common_framework.core.llm", "TokenUsage"),
+    "ToolCall": ("common_framework.core.llm", "ToolCall"),
     # Agents
     "ApprovalDecision": ("common_framework.agents.hitl", "ApprovalDecision"),
     "ApprovalRequest": ("common_framework.agents.hitl", "ApprovalRequest"),

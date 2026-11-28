@@ -24,6 +24,7 @@ from common_framework.core.llm import (
     LLMFactory,
     Role,
     TokenUsage,
+    ToolCall,
 )
 from common_framework.tools.base import Tool, ToolExecutionError
 from common_framework.tools.registry import ToolNotFoundError, ToolRegistry, global_tool_registry
@@ -85,6 +86,7 @@ class ReActAgent:
         max_iterations: int = 8,
         system_prompt: Optional[str] = None,
         completion_guardrail: Optional[Any] = None,
+        native_tool_calling: bool = True,
     ) -> None:
         self.llm_client = llm_client or LLMFactory.create()
         if isinstance(tools, ToolRegistry):
@@ -101,6 +103,7 @@ class ReActAgent:
         self.max_iterations = max_iterations
         self.system_prompt_template = system_prompt or DEFAULT_REACT_SYSTEM_PROMPT
         self.completion_guardrail = completion_guardrail
+        self.native_tool_calling = native_tool_calling
 
     def _build_tools_description(self) -> tuple[str, str]:
         all_tools = self.registry.list_tools()
@@ -190,12 +193,78 @@ class ReActAgent:
             if step is not None:
                 yield step
 
+    async def _execute_tool_with_hitl(
+        self,
+        action: str,
+        action_args: dict[str, Any],
+        context: Optional[dict[str, Any]],
+        tool_names: str,
+    ) -> tuple[str, dict[str, Any]]:
+        """Resolve a tool from the registry and execute it with HITL approval enforcement."""
+        try:
+            tool_obj = self.registry.get(action)
+        except ToolNotFoundError:
+            tool_obj = None
+
+        if not tool_obj:
+            return f"Error: Tool '{action}' is not found. Available tools: [{tool_names}].", action_args
+
+        if not getattr(tool_obj, "requires_approval", False):
+            try:
+                result = await self.registry.execute(action, **action_args)
+                return str(result), action_args
+            except Exception as exc:
+                return f"Error executing tool '{action}': {exc}", action_args
+
+        if not self.approval_hook:
+            return (
+                f"Execution blocked: Tool '{action}' requires approval, "
+                "but no approval_hook is configured on the agent."
+            ), action_args
+
+        try:
+            review = await self.approval_hook.review(
+                ApprovalRequest(
+                    tool_name=action,
+                    arguments=action_args,
+                    context=context,
+                )
+            )
+        except Exception as exc:
+            return f"Execution blocked: Approval hook failed with error: {exc}", action_args
+
+        if review is None or not hasattr(review, "decision"):
+            return f"Execution blocked: Approval hook returned invalid review {review!r}", action_args
+        if review.decision == ApprovalDecision.REJECTED:
+            return f"Execution blocked: {review.reason or 'Rejected by human operator.'}", action_args
+        if review.decision == ApprovalDecision.MODIFIED:
+            if isinstance(review.modified_arguments, dict):
+                action_args = review.modified_arguments
+            elif review.modified_arguments is not None:
+                return (
+                    f"Execution blocked: Modified arguments must be a dictionary, "
+                    f"got {type(review.modified_arguments).__name__}"
+                ), action_args
+        elif review.decision != ApprovalDecision.APPROVED:
+            return f"Execution blocked: Unrecognized approval decision {review.decision!r}", action_args
+
+        try:
+            result = await self.registry.execute(action, approved=True, **action_args)
+            return str(result), action_args
+        except Exception as exc:
+            return f"Error executing tool '{action}': {exc}", action_args
+
     async def _execute_loop(
         self,
         query: str,
         context: Optional[dict[str, Any]] = None,
     ) -> AsyncIterator[tuple[Optional[AgentStep], Optional[AgentResponse]]]:
         tools_desc, tool_names = self._build_tools_description()
+        tool_schemas = (
+            [t.to_openai_schema() for t in self.registry.list_tools()]
+            if self.native_tool_calling
+            else []
+        )
         system_content = self.system_prompt_template.format(
             tools_description=tools_desc,
             tool_names=tool_names,
@@ -208,12 +277,14 @@ class ReActAgent:
             ChatMessage(role=Role.USER, content=query),
         ]
 
+        native_messages: list[ChatMessage] = []
         scratchpad: list[str] = []
+        used_native_tool_calls = False
         cumulative_usage = TokenUsage()
 
         for iteration in range(1, self.max_iterations + 1):
-            # Assemble current conversation with working scratchpad
-            current_messages = list(conversation)
+            # Assemble current conversation with native tool history and/or working scratchpad
+            current_messages = [*conversation, *native_messages]
             if scratchpad:
                 current_messages.append(
                     ChatMessage(
@@ -223,13 +294,51 @@ class ReActAgent:
                 )
 
             # Generate LLM thought and next action
-            resp = await self.llm_client.complete(current_messages)
+            complete_kwargs: dict[str, Any] = {"tools": tool_schemas} if tool_schemas else {}
+            resp = await self.llm_client.complete(current_messages, **complete_kwargs)
             if resp.usage:
                 cumulative_usage.prompt_tokens += resp.usage.prompt_tokens
                 cumulative_usage.completion_tokens += resp.usage.completion_tokens
                 cumulative_usage.total_tokens += resp.usage.total_tokens
 
+            # Native provider tool_calls path
+            if resp.tool_calls:
+                used_native_tool_calls = True
+                native_messages.append(
+                    ChatMessage(
+                        role=Role.ASSISTANT,
+                        content=resp.content,
+                        tool_calls=resp.tool_calls,
+                    )
+                )
+                for tc in resp.tool_calls:
+                    thought = resp.content.strip() or f"Calling tool '{tc.name}'."
+                    observation, executed_args = await self._execute_tool_with_hitl(
+                        tc.name,
+                        dict(tc.arguments),
+                        context,
+                        tool_names,
+                    )
+                    native_messages.append(
+                        ChatMessage(
+                            role=Role.TOOL,
+                            content=observation,
+                            tool_call_id=tc.id,
+                            name=tc.name,
+                        )
+                    )
+                    yield AgentStep(
+                        thought=thought,
+                        action=tc.name,
+                        action_input=executed_args,
+                        observation=observation,
+                        step_index=iteration,
+                    ), None
+                continue
+
             thought, action, action_input, final_answer = self._parse_output(resp.content)
+            if used_native_tool_calls and final_answer is None and not action and resp.content.strip():
+                final_answer = resp.content.strip()
 
             # Case 1: Final answer reached
             if final_answer is not None:
@@ -256,91 +365,30 @@ class ReActAgent:
                 )
                 return
 
-            # Case 2: Tool execution step
+            # Case 2: Textual ReAct tool execution fallback
             if not action:
-                # LLM produced neither action nor final answer; prompt it to conclude or act
                 scratchpad.append(f"Thought: {thought}\nObservation: Please specify an Action or Final Answer.")
                 continue
 
-            # Verify tool existence
-            try:
-                tool_obj = self.registry.get(action)
-            except ToolNotFoundError:
-                tool_obj = None
-
-            action_args = action_input or {}
-            observation: str = ""
-
-            if not tool_obj:
-                observation = f"Error: Tool '{action}' is not found. Available tools: [{tool_names}]."
-            else:
-                # Human-in-the-Loop check
-                requires_hitl = getattr(tool_obj, "requires_approval", False)
-                if requires_hitl:
-                    if not self.approval_hook:
-                        observation = (
-                            f"Execution blocked: Tool '{action}' requires approval, "
-                            "but no approval_hook is configured on the agent."
-                        )
-                    else:
-                        try:
-                            review = await self.approval_hook.review(
-                                ApprovalRequest(
-                                    tool_name=action,
-                                    arguments=action_args,
-                                    context=context,
-                                )
-                            )
-                        except Exception as exc:
-                            observation = f"Execution blocked: Approval hook failed with error: {exc}"
-                            review = None
-
-                        if observation:
-                            pass
-                        elif review is None or not hasattr(review, "decision"):
-                            observation = f"Execution blocked: Approval hook returned invalid review {review!r}"
-                        elif review.decision == ApprovalDecision.REJECTED:
-                            observation = f"Execution blocked: {review.reason or 'Rejected by human operator.'}"
-                        elif review.decision == ApprovalDecision.MODIFIED:
-                            if isinstance(review.modified_arguments, dict):
-                                action_args = review.modified_arguments
-                            elif review.modified_arguments is not None:
-                                observation = f"Execution blocked: Modified arguments must be a dictionary, got {type(review.modified_arguments).__name__}"
-                                action_args = None
-                            if action_args is not None:
-                                try:
-                                    result = await self.registry.execute(action, approved=True, **action_args)
-                                    observation = str(result)
-                                except Exception as exc:
-                                    observation = f"Error executing tool '{action}': {exc}"
-                        elif review.decision == ApprovalDecision.APPROVED:
-                            try:
-                                result = await self.registry.execute(action, approved=True, **action_args)
-                                observation = str(result)
-                            except Exception as exc:
-                                observation = f"Error executing tool '{action}': {exc}"
-                        else:
-                            observation = f"Execution blocked: Unrecognized approval decision {review.decision!r}"
-                else:
-                    try:
-                        result = await self.registry.execute(action, **action_args)
-                        observation = str(result)
-                    except Exception as exc:
-                        observation = f"Error executing tool '{action}': {exc}"
+            observation, executed_args = await self._execute_tool_with_hitl(
+                action,
+                action_input or {},
+                context,
+                tool_names,
+            )
 
             step = AgentStep(
                 thought=thought,
                 action=action,
-                action_input=action_args,
+                action_input=executed_args,
                 observation=observation,
                 step_index=iteration,
             )
 
-            # Record step in scratchpad
             step_text = (
                 f"Thought: {thought}\n"
                 f"Action: {action}\n"
-                f"Action Input: {json.dumps(action_args)}\n"
+                f"Action Input: {json.dumps(executed_args)}\n"
                 f"Observation: {observation}"
             )
             scratchpad.append(step_text)

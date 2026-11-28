@@ -49,23 +49,49 @@ class Role(str, Enum):
     TOOL = "tool"
 
 
+class ToolCall(BaseModel):
+    """Normalized tool/function invocation returned by an LLM provider."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
 class ChatMessage(BaseModel):
     """A single message in a chat completion conversation."""
 
     model_config = ConfigDict(frozen=True)
 
     role: Role | Literal["system", "user", "assistant", "tool"] = Role.USER
-    content: str
+    content: str = ""
     name: Optional[str] = None
+    tool_calls: Optional[list[ToolCall]] = None
+    tool_call_id: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert message to provider-compatible payload format."""
         data: dict[str, Any] = {
             "role": self.role.value if isinstance(self.role, Role) else str(self.role),
-            "content": self.content,
+            "content": None if (self.tool_calls and not self.content) else self.content,
         }
         if self.name:
             data["name"] = self.name
+        if self.tool_call_id:
+            data["tool_call_id"] = self.tool_call_id
+        if self.tool_calls:
+            data["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": json.dumps(tc.arguments),
+                    },
+                }
+                for tc in self.tool_calls
+            ]
         return data
 
 
@@ -84,6 +110,7 @@ class ChatResponse(BaseModel):
     content: str
     model: str
     usage: TokenUsage = Field(default_factory=TokenUsage)
+    tool_calls: list[ToolCall] = Field(default_factory=list)
     raw: Optional[dict[str, Any]] = None
     fallback_attempts: list[dict[str, Any]] = Field(
         default_factory=list,
@@ -129,6 +156,73 @@ def _extract_json_payload(raw: str) -> str:
             return text[start_bracket : end_bracket + 1].strip()
 
     return text
+
+
+def _parse_openai_tool_calls(raw_calls: Any) -> list[ToolCall]:
+    """Parse OpenAI/Gemini-style tool_calls list into normalized ToolCall objects."""
+    if not isinstance(raw_calls, list):
+        return []
+    parsed: list[ToolCall] = []
+    for idx, item in enumerate(raw_calls):
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") or {}
+        name = fn.get("name") or item.get("name") or ""
+        if not name:
+            continue
+        raw_args = fn.get("arguments", item.get("arguments", {}))
+        if isinstance(raw_args, str):
+            try:
+                loaded = json.loads(raw_args) if raw_args.strip() else {}
+                args = loaded if isinstance(loaded, dict) else {"input": loaded}
+            except json.JSONDecodeError:
+                args = {"raw": raw_args}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+        parsed.append(ToolCall(id=str(item.get("id") or f"call_{idx}"), name=str(name), arguments=args))
+    return parsed
+
+
+def _to_anthropic_tools(tools: Any) -> list[dict[str, Any]]:
+    """Convert OpenAI function-calling tool schemas to Anthropic tool definitions."""
+    if not isinstance(tools, list):
+        return []
+    converted: list[dict[str, Any]] = []
+    for tool_def in tools:
+        if not isinstance(tool_def, dict):
+            continue
+        if "input_schema" in tool_def and "name" in tool_def:
+            converted.append(tool_def)
+            continue
+        fn = tool_def.get("function") or {}
+        name = fn.get("name")
+        if not name:
+            continue
+        converted.append(
+            {
+                "name": name,
+                "description": fn.get("description", ""),
+                "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+            }
+        )
+    return converted
+
+
+def _to_anthropic_tool_choice(tool_choice: Any) -> Any:
+    """Convert OpenAI tool_choice values to Anthropic tool_choice format."""
+    if tool_choice == "auto":
+        return {"type": "auto"}
+    if tool_choice == "required":
+        return {"type": "any"}
+    if tool_choice == "none":
+        return {"type": "none"}
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+        fn_name = (tool_choice.get("function") or {}).get("name")
+        if fn_name:
+            return {"type": "tool", "name": fn_name}
+    return tool_choice
 
 
 def _parse_retry_after(headers: httpx.Headers) -> Optional[float]:
@@ -423,6 +517,7 @@ class OpenAICompatibleClient(HttpClientMixin, BaseLLMClient):
         choice = choices[0] if choices else {}
         message = choice.get("message") or {}
         content = message.get("content", "") or ""
+        tool_calls = _parse_openai_tool_calls(message.get("tool_calls"))
 
         usage_data = data.get("usage") or {}
         prompt_tokens_details = usage_data.get("prompt_tokens_details") or {}
@@ -443,6 +538,7 @@ class OpenAICompatibleClient(HttpClientMixin, BaseLLMClient):
             content=content,
             model=data.get("model", target_model),
             usage=usage,
+            tool_calls=tool_calls,
             raw=data,
         )
         self._record_cost_if_enabled(res)
@@ -702,13 +798,47 @@ class AnthropicClient(HttpClientMixin, BaseLLMClient):
             role_val = m.role.value if isinstance(m.role, Role) else str(m.role)
             if role_val == "system":
                 system_prompts.append(m.content)
-            elif role_val in ("user", "tool"):
+            elif role_val == "tool":
+                if m.tool_call_id:
+                    anthropic_messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": m.tool_call_id,
+                                    "content": m.content,
+                                }
+                            ],
+                        }
+                    )
+                else:
+                    anthropic_messages.append({"role": "user", "content": m.content})
+            elif role_val == "user":
                 anthropic_messages.append({"role": "user", "content": m.content})
             elif role_val == "assistant":
-                anthropic_messages.append({"role": "assistant", "content": m.content})
+                if m.tool_calls:
+                    blocks: list[dict[str, Any]] = []
+                    if m.content:
+                        blocks.append({"type": "text", "text": m.content})
+                    for tc in m.tool_calls:
+                        blocks.append(
+                            {
+                                "type": "tool_use",
+                                "id": tc.id,
+                                "name": tc.name,
+                                "input": tc.arguments,
+                            }
+                        )
+                    anthropic_messages.append({"role": "assistant", "content": blocks})
+                else:
+                    anthropic_messages.append({"role": "assistant", "content": m.content})
 
         if not anthropic_messages:
             anthropic_messages.append({"role": "user", "content": "Hello"})
+
+        tools = kwargs.pop("tools", None)
+        tool_choice = kwargs.pop("tool_choice", None)
 
         payload: dict[str, Any] = {
             "model": target_model,
@@ -717,6 +847,12 @@ class AnthropicClient(HttpClientMixin, BaseLLMClient):
             "temperature": target_temp,
             **kwargs,
         }
+        if tools:
+            anthropic_tools = _to_anthropic_tools(tools)
+            if anthropic_tools:
+                payload["tools"] = anthropic_tools
+        if tool_choice is not None:
+            payload["tool_choice"] = _to_anthropic_tool_choice(tool_choice)
         if stream:
             payload["stream"] = True
         if system_prompts:
@@ -757,6 +893,15 @@ class AnthropicClient(HttpClientMixin, BaseLLMClient):
             if isinstance(b, dict) and b.get("type") == "text"
         ]
         content = "".join(text_parts)
+        tool_calls = [
+            ToolCall(
+                id=str(b.get("id") or f"toolu_{idx}"),
+                name=str(b.get("name") or ""),
+                arguments=b.get("input") if isinstance(b.get("input"), dict) else {},
+            )
+            for idx, b in enumerate(content_blocks)
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name")
+        ]
 
         usage_data = data.get("usage") or {}
         input_toks = usage_data.get("input_tokens", 0)
@@ -773,6 +918,7 @@ class AnthropicClient(HttpClientMixin, BaseLLMClient):
             content=content,
             model=data.get("model", target_model),
             usage=usage,
+            tool_calls=tool_calls,
             raw=data,
         )
         self._record_cost_if_enabled(res)
