@@ -24,6 +24,7 @@ from common_framework.core.llm import (
     LLMFactory,
     Role,
     TokenUsage,
+    ToolCall,
 )
 from common_framework.core.resilience import (
     CircuitBreaker,
@@ -54,6 +55,7 @@ __all__ = [
     "ChatMessage",
     "ChatResponse",
     "TokenUsage",
+    "ToolCall",
     "Role",
     "LLMFactory",
     "FrameworkDeprecationWarning",
