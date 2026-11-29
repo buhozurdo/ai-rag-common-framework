@@ -12,7 +12,7 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Generic, Literal, Optional, Sequence, TypeVar, Union
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from common_framework.core._async import HttpClientMixin
 from common_framework.core.config import Settings, get_settings
@@ -59,22 +59,93 @@ class ToolCall(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
+class ContentBlock(BaseModel):
+    """A single multimodal content block within a ChatMessage."""
+
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["text", "image_url", "base64_image"]
+    text: Optional[str] = None
+    url: Optional[str] = None
+    detail: Optional[Literal["auto", "low", "high"]] = None
+    data: Optional[str] = None
+    media_type: str = "image/png"
+
+    @model_validator(mode="after")
+    def _validate_block_fields(self) -> "ContentBlock":
+        if self.type == "text" and self.text is None:
+            raise ValueError("ContentBlock with type='text' requires 'text'.")
+        if self.type == "image_url" and not self.url:
+            raise ValueError("ContentBlock with type='image_url' requires a non-empty 'url'.")
+        if self.type == "base64_image":
+            if not self.data:
+                raise ValueError("ContentBlock with type='base64_image' requires non-empty 'data'.")
+            if not self.media_type:
+                raise ValueError("ContentBlock with type='base64_image' requires non-empty 'media_type'.")
+        return self
+
+    def _image_url_payload(self, url: str) -> dict[str, Any]:
+        img: dict[str, Any] = {"url": url}
+        if self.detail is not None:
+            img["detail"] = self.detail
+        return {"type": "image_url", "image_url": img}
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        """Serialize block for OpenAI-compatible Chat Completions (OpenAI, Gemini, Ollama)."""
+        if self.type == "text":
+            return {"type": "text", "text": self.text or ""}
+        if self.type == "image_url":
+            return self._image_url_payload(self.url or "")
+        raw = self.data or ""
+        uri = raw if raw.startswith("data:") else f"data:{self.media_type};base64,{raw}"
+        return self._image_url_payload(uri)
+
+    def to_anthropic_dict(self) -> dict[str, Any]:
+        """Serialize block for Anthropic's native Messages API."""
+        if self.type == "text":
+            return {"type": "text", "text": self.text or ""}
+        if self.type == "image_url":
+            return {"type": "image", "source": {"type": "url", "url": self.url or ""}}
+        raw = self.data or ""
+        media_type = self.media_type
+        if raw.startswith("data:") and ";base64," in raw:
+            header, raw = raw.split(";base64,", 1)
+            media_type = header[5:] or media_type
+        return {
+            "type": "image",
+            "source": {"type": "base64", "media_type": media_type, "data": raw},
+        }
+
+
 class ChatMessage(BaseModel):
     """A single message in a chat completion conversation."""
 
     model_config = ConfigDict(frozen=True)
 
     role: Role | Literal["system", "user", "assistant", "tool"] = Role.USER
-    content: str = ""
+    content: Union[str, list[ContentBlock]] = ""
     name: Optional[str] = None
     tool_calls: Optional[list[ToolCall]] = None
     tool_call_id: Optional[str] = None
 
+    def text_content(self) -> str:
+        """Return plain text extracted from string or multimodal ContentBlock content."""
+        if isinstance(self.content, str):
+            return self.content
+        return "\n".join(b.text for b in self.content if b.type == "text" and b.text is not None)
+
+    def serialized_content(self) -> Union[str, list[dict[str, Any]]]:
+        """Serialize content to OpenAI-compatible string or list of content block dicts."""
+        if isinstance(self.content, str):
+            return self.content
+        return [b.to_openai_dict() for b in self.content]
+
     def to_dict(self) -> dict[str, Any]:
         """Convert message to provider-compatible payload format."""
+        serialized = None if (self.tool_calls and not self.content) else self.serialized_content()
         data: dict[str, Any] = {
             "role": self.role.value if isinstance(self.role, Role) else str(self.role),
-            "content": None if (self.tool_calls and not self.content) else self.content,
+            "content": serialized,
         }
         if self.name:
             data["name"] = self.name
@@ -794,10 +865,15 @@ class AnthropicClient(HttpClientMixin, BaseLLMClient):
         system_prompts: list[str] = []
         anthropic_messages: list[dict[str, Any]] = []
 
+        def _anthropic_content(msg: ChatMessage) -> Union[str, list[dict[str, Any]]]:
+            if isinstance(msg.content, str):
+                return msg.content
+            return [b.to_anthropic_dict() for b in msg.content]
+
         for m in messages:
             role_val = m.role.value if isinstance(m.role, Role) else str(m.role)
             if role_val == "system":
-                system_prompts.append(m.content)
+                system_prompts.append(m.text_content())
             elif role_val == "tool":
                 if m.tool_call_id:
                     anthropic_messages.append(
@@ -807,19 +883,21 @@ class AnthropicClient(HttpClientMixin, BaseLLMClient):
                                 {
                                     "type": "tool_result",
                                     "tool_use_id": m.tool_call_id,
-                                    "content": m.content,
+                                    "content": _anthropic_content(m),
                                 }
                             ],
                         }
                     )
                 else:
-                    anthropic_messages.append({"role": "user", "content": m.content})
+                    anthropic_messages.append({"role": "user", "content": _anthropic_content(m)})
             elif role_val == "user":
-                anthropic_messages.append({"role": "user", "content": m.content})
+                anthropic_messages.append({"role": "user", "content": _anthropic_content(m)})
             elif role_val == "assistant":
                 if m.tool_calls:
                     blocks: list[dict[str, Any]] = []
-                    if m.content:
+                    if isinstance(m.content, list):
+                        blocks.extend(b.to_anthropic_dict() for b in m.content)
+                    elif m.content:
                         blocks.append({"type": "text", "text": m.content})
                     for tc in m.tool_calls:
                         blocks.append(
@@ -832,7 +910,7 @@ class AnthropicClient(HttpClientMixin, BaseLLMClient):
                         )
                     anthropic_messages.append({"role": "assistant", "content": blocks})
                 else:
-                    anthropic_messages.append({"role": "assistant", "content": m.content})
+                    anthropic_messages.append({"role": "assistant", "content": _anthropic_content(m)})
 
         if not anthropic_messages:
             anthropic_messages.append({"role": "user", "content": "Hello"})
