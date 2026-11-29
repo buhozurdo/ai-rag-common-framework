@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from common_framework import ToolCall
-from common_framework.agents.hitl import ApprovalRequest, ApprovalResponse, CallableApprovalHook
+from common_framework.agents.hitl import ApprovalDecision, ApprovalRequest, ApprovalResponse, CallableApprovalHook
 from common_framework.agents.react import ReActAgent
 from common_framework.core.config import Settings
 from common_framework.core.llm import (
@@ -20,6 +20,9 @@ from common_framework.core.llm import (
     OpenAICompatibleClient,
     Role,
     TokenUsage,
+    _parse_openai_tool_calls,
+    _to_anthropic_tool_choice,
+    _to_anthropic_tools,
 )
 from common_framework.tools.base import tool
 from common_framework.tools.registry import ToolRegistry
@@ -270,3 +273,156 @@ async def test_react_agent_native_tool_calling_disabled():
     assert result.output == "Textual only."
     _, first_kwargs = llm.recorded_calls[0]
     assert "tools" not in first_kwargs
+
+
+def test_tool_call_parsing_and_anthropic_conversion_edge_cases():
+    # _parse_openai_tool_calls edge cases
+    assert _parse_openai_tool_calls("not-a-list") == []
+    parsed = _parse_openai_tool_calls(
+        [
+            "bad-item",
+            {"id": "x", "function": {}},  # missing name
+            {"id": "c1", "function": {"name": "t1", "arguments": "{bad-json"}},
+            {"id": "c2", "function": {"name": "t2", "arguments": {"k": "v"}}},
+            {"id": "c3", "function": {"name": "t3", "arguments": 123}},
+        ]
+    )
+    assert [p.id for p in parsed] == ["c1", "c2", "c3"]
+    assert parsed[0].arguments == {"raw": "{bad-json"}
+    assert parsed[1].arguments == {"k": "v"}
+    assert parsed[2].arguments == {}
+
+    # _to_anthropic_tools edge cases
+    assert _to_anthropic_tools("not-a-list") == []
+    anthropic_tools = _to_anthropic_tools(
+        [
+            "bad-item",
+            {"name": "already", "input_schema": {"type": "object"}},
+            {"type": "function", "function": {}},  # missing name
+        ]
+    )
+    assert anthropic_tools == [{"name": "already", "input_schema": {"type": "object"}}]
+
+    # _to_anthropic_tool_choice variants
+    assert _to_anthropic_tool_choice("auto") == {"type": "auto"}
+    assert _to_anthropic_tool_choice("required") == {"type": "any"}
+    assert _to_anthropic_tool_choice("none") == {"type": "none"}
+    assert _to_anthropic_tool_choice({"type": "function", "function": {"name": "calc"}}) == {
+        "type": "tool",
+        "name": "calc",
+    }
+    assert _to_anthropic_tool_choice({"type": "custom"}) == {"type": "custom"}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_tool_message_without_id_and_empty_assistant_content():
+    captured: list[dict[str, Any]] = []
+    http_client = _mock_transport(
+        captured,
+        {"model": "claude-3-5-sonnet-latest", "content": [{"type": "text", "text": "ok"}], "usage": {}},
+    )
+    client = AnthropicClient(api_key="test-key", settings=Settings(), client=http_client)
+    messages = [
+        ChatMessage(role=Role.ASSISTANT, content="", tool_calls=[ToolCall(id="t1", name="fn", arguments={})]),
+        ChatMessage(role=Role.TOOL, content="plain tool text"),
+    ]
+    resp = await client.complete(messages)
+    await http_client.aclose()
+
+    assert resp.content == "ok"
+    assert captured[0]["messages"][0]["content"] == [{"type": "tool_use", "id": "t1", "name": "fn", "input": {}}]
+    assert captured[0]["messages"][1] == {"role": "user", "content": "plain tool text"}
+
+
+@tool(name="boom_tool", description="Always raises.")
+def _boom_tool(x: str) -> str:
+    raise RuntimeError(f"boom:{x}")
+
+
+@pytest.mark.asyncio
+async def test_react_agent_hitl_branches_and_guardrail():
+    registry = ToolRegistry()
+    registry.register(_boom_tool)
+    registry.register(_purge_cache)
+
+    # 1. Missing approval_hook + tool raising exception
+    llm1 = _NativeToolMockLLM(
+        [
+            ChatResponse(
+                content="",
+                model="m",
+                tool_calls=[
+                    ToolCall(id="1", name="boom_tool", arguments={"x": "a"}),
+                    ToolCall(id="2", name="purge_cache", arguments={"scope": "s"}),
+                ],
+            ),
+            ChatResponse(content="Done", model="m"),
+        ]
+    )
+    res1 = await ReActAgent(llm_client=llm1, tools=registry).run("q")
+    assert "Error executing tool 'boom_tool'" in res1.steps[0].observation
+    assert "no approval_hook is configured" in res1.steps[1].observation
+
+    # 2. Hook raising, invalid review, MODIFIED (dict + non-dict), APPROVED, unrecognized decision
+    class _BrokenHook:
+        async def review(self, req: ApprovalRequest) -> Any:
+            if req.arguments.get("scope") == "raise":
+                raise ValueError("hook crashed")
+            if req.arguments.get("scope") == "invalid":
+                return "not-a-review"
+            if req.arguments.get("scope") == "mod_bad":
+                return type(
+                    "BadModReview",
+                    (),
+                    {"decision": ApprovalDecision.MODIFIED, "modified_arguments": ["bad"]},
+                )()
+            if req.arguments.get("scope") == "mod_ok":
+                return ApprovalResponse.modify({"scope": "clean"})
+            if req.arguments.get("scope") == "approve":
+                return ApprovalResponse.approve()
+            return type("FakeReview", (), {"decision": "unknown"})()
+
+    llm2 = _NativeToolMockLLM(
+        [
+            ChatResponse(
+                content="",
+                model="m",
+                tool_calls=[
+                    ToolCall(id="1", name="purge_cache", arguments={"scope": "raise"}),
+                    ToolCall(id="2", name="purge_cache", arguments={"scope": "invalid"}),
+                    ToolCall(id="3", name="purge_cache", arguments={"scope": "mod_bad"}),
+                    ToolCall(id="4", name="purge_cache", arguments={"scope": "mod_ok"}),
+                    ToolCall(id="5", name="purge_cache", arguments={"scope": "approve"}),
+                    ToolCall(id="6", name="purge_cache", arguments={"scope": "other"}),
+                ],
+            ),
+            ChatResponse(content="All handled", model="m"),
+        ]
+    )
+    res2 = await ReActAgent(llm_client=llm2, tools=registry, approval_hook=_BrokenHook()).run("q")  # type: ignore[arg-type]
+    assert "Approval hook failed" in res2.steps[0].observation
+    assert "invalid review" in res2.steps[1].observation
+    assert "Modified arguments must be a dictionary" in res2.steps[2].observation
+    assert res2.steps[3].observation == "purged:clean"
+    assert res2.steps[4].observation == "purged:approve"
+    assert "Unrecognized approval decision" in res2.steps[5].observation
+
+    # 3. Completion guardrail rejection then pass
+    class _Guardrail:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def verify(self, answer: str, steps: Any = None) -> Any:
+            self.calls += 1
+            passed = self.calls > 1
+            return type("Review", (), {"passed": passed, "reason": "needs revision"})()
+
+    llm3 = _NativeToolMockLLM(
+        [
+            ChatResponse(content="Final Answer: Draft 1", model="m"),
+            ChatResponse(content="Final Answer: Draft 2", model="m"),
+        ]
+    )
+    res3 = await ReActAgent(llm_client=llm3, tools=registry, completion_guardrail=_Guardrail()).run("q")
+    assert res3.output == "Draft 2"
+
