@@ -62,6 +62,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ChatMessage": ("common_framework.core.llm", "ChatMessage"),
     "ChatResponse": ("common_framework.core.llm", "ChatResponse"),
     "ChatStreamChunk": ("common_framework.core.llm", "ChatStreamChunk"),
+    "ContentBlock": ("common_framework.core.llm", "ContentBlock"),
     "FallbackCandidate": ("common_framework.core.llm", "FallbackCandidate"),
     "FallbackLLMClient": ("common_framework.core.llm", "FallbackLLMClient"),
     "LLMFactory": ("common_framework.core.llm", "LLMFactory"),
