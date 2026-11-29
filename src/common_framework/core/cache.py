@@ -392,19 +392,47 @@ class CachedLLMClient(BaseLLMClient):
         """Compute partitioned cache namespace accounting for model, temperature, system prompt, and multi-turn context."""
         m_str = (model or getattr(self.underlying_client, "default_model", "default")).lower().strip()
         t_str = f"t{temperature:.2f}" if temperature is not None else "t_def"
-        sys_msgs = [m.content for m in messages if getattr(m, "role", None) in ("system", "System", Role.SYSTEM)]
+        sys_msgs = [
+            m.text_content()
+            for m in messages
+            if getattr(m, "role", None) in ("system", "System", Role.SYSTEM)
+        ]
         sys_hash = hashlib.sha256(sys_msgs[0].encode("utf-8")).hexdigest()[:8] if sys_msgs else "nosys"
+        # Include non-text blocks from the trailing message so different images never share a cache key.
+        last_non_text = (
+            [b.model_dump(mode="json") for b in messages[-1].content if b.type != "text"]
+            if messages and isinstance(messages[-1].content, list)
+            else []
+        )
+        media_suffix = (
+            ":" + hashlib.sha256(json.dumps(last_non_text, sort_keys=True).encode("utf-8")).hexdigest()[:8]
+            if last_non_text
+            else ""
+        )
         history_msgs = messages[:-1] if len(messages) > 1 else []
         if history_msgs:
-            hist_str = json.dumps([{"r": str(getattr(m, "role", "")), "c": getattr(m, "content", "")} for m in history_msgs])
+            hist_str = json.dumps(
+                [
+                    {
+                        "r": str(getattr(m, "role", "")),
+                        "c": m.model_dump(mode="json").get("content", "") if hasattr(m, "model_dump") else getattr(m, "content", ""),
+                    }
+                    for m in history_msgs
+                ],
+                sort_keys=True,
+            )
             hist_hash = hashlib.sha256(hist_str.encode("utf-8")).hexdigest()[:8]
-            return f"{self.namespace}:{m_str}:{t_str}:{sys_hash}:{hist_hash}"
-        return f"{self.namespace}:{m_str}:{t_str}:{sys_hash}"
+            return f"{self.namespace}:{m_str}:{t_str}:{sys_hash}:{hist_hash}{media_suffix}"
+        return f"{self.namespace}:{m_str}:{t_str}:{sys_hash}{media_suffix}"
 
     def _extract_query_text(self, messages: list[ChatMessage]) -> str:
         """Extract user prompt text for semantic indexing."""
-        user_messages = [m.content for m in messages if getattr(m, "role", None) in ("user", "User", Role.USER)]
-        return user_messages[-1] if user_messages else (messages[-1].content if messages else "")
+        user_messages = [
+            m.text_content()
+            for m in messages
+            if getattr(m, "role", None) in ("user", "User", Role.USER)
+        ]
+        return user_messages[-1] if user_messages else (messages[-1].text_content() if messages else "")
 
     async def complete(
         self,
