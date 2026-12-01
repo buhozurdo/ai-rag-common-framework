@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file following [Keep 
 
 ---
 
+## [v0.24.0] - 2026-12-01
+
+### Added
+- **Workflow HITL Interrupt Sentinels (`FEAT-51`):** `StateGraph(interrupt_before=[...], interrupt_after=[...])` pauses execution at the named nodes, persists a checkpoint and returns a `WorkflowResult` with `interrupted`, `interrupt_type`, `interrupted_at` and `thread_id`. Calling `run()` again with the same `thread_id` resumes exactly where it stopped; `initial_state` is merged to apply human edits on resume.
+- **Test Suite:** `tests/test_workflow_interrupts.py` covering before/after pauses, state edits on resume, multi-interrupt runs, generated thread ids, validation and `run_sync`.
+
+### Changed
+- **Version Bump:** `0.23.0` -> `0.24.0`.
+- Checkpoint `step` numbers now keep increasing across resumed runs.
+
+---
+
 ## [v0.20.0] - 2026-11-26
 
 ### Pull Request
