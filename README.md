@@ -5,264 +5,175 @@
 [![CI](https://github.com/buhozurdo/ai-rag-common-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/buhozurdo/ai-rag-common-framework/actions/workflows/ci.yml)
 [![License](https://img.shields.io/pypi/l/ai-rag-common-framework.svg)](LICENSE)
 
-> A modular Python foundation framework for building Retrieval-Augmented Generation (RAG) pipelines, Model Context Protocol (MCP 2.x) servers, autonomous multi-agent workflows, and AI microservices.
+**A lightweight, typed Python foundation for production RAG pipelines, MCP servers, and multi-agent workflows, with four core dependencies and no lock-in to any LLM provider.**
 
-**Documentation Hub:** [English Wiki](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-Home) | [Wiki en Español](https://github.com/buhozurdo/ai-rag-common-framework/wiki/es-Home)
-
----
-
-## What Problem Does It Solve?
-
-Building AI applications often forces engineering teams to choose between two extremes:
-1. **Monolithic AI frameworks** with massive, fragile dependency trees, opaque abstractions, and opinionated runtime behavior that make debugging, latency management, and deployment difficult.
-2. **Ad-hoc glue code** written from scratch to connect LLM providers, vector stores, prompt formatting, and tool execution, leading to duplicated maintenance effort and inconsistent error handling.
-
-**AI RAG Common Framework** provides a lightweight, composable alternative centered on Python standard library conventions and minimal base dependencies (`pydantic`, `pydantic-settings`, `httpx`, and `typing-extensions`). It offers typed primitives that can be adopted incrementally: use only the unified LLM client, plug in an embedded SQLite or PostgreSQL vector store, export RAG pipelines as Model Context Protocol (MCP) tools, or coordinate multi-agent graphs with `StateGraph` and `ReActAgent`.
-
-### Who Is It For?
-- **Python Backend & AI Engineers** building RAG systems or AI-assisted microservices who need inspectable, typed primitives without mandatory external services.
-- **Tool & Platform Developers** exposing domain APIs to LLMs through the Model Context Protocol (MCP 2.x via stdio or SSE).
-- **Engineering Teams** seeking structured outputs, multi-provider failover routing, and stateful agent coordination without adopting monolithic dependencies.
+[Documentation (English)](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-Home) | [Documentación (Español)](https://github.com/buhozurdo/ai-rag-common-framework/wiki/es-Home) | [API Cheat Sheet](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-API-CHEATSHEET) | [Changelog](CHANGELOG.md)
 
 ---
 
-## First Run: In-Memory RAG & MCP Tool
+## Why this framework
 
-This initial walkthrough demonstrates document ingestion, vector retrieval, and single-line MCP tool export using an in-memory vector store. It requires **no external database** and **no third-party API keys**.
+| | |
+|---|---|
+| **Small and inspectable** | Core dependencies are `pydantic`, `pydantic-settings`, `httpx` and `typing-extensions`. No hidden prompts, no heavy abstraction layers, and every component is a typed class you can read, test and replace. |
+| **Adopt one piece at a time** | Use only the LLM client, or only the vector store, or only the MCP adapter. Nothing forces you to take the whole stack. |
+| **Built for production** | Provider failover with circuit breaking, semantic caching, durable workflow checkpoints, human-in-the-loop approvals, prompt-injection and PII guardrails, cost tracking, Prometheus metrics and OpenTelemetry-style tracing. |
+| **Provider independent** | One async interface for OpenAI, Gemini, Anthropic, Ollama, DeepSeek, Groq and vLLM. Switching or combining providers is a configuration change, not a rewrite. |
 
-### Prerequisites
-- **Python**: Version `3.11` or higher (verified via `pyproject.toml`).
-- **Package installation**: Install with the `mcp` extra so the MCP server adapter is available:
-  ```bash
-  pip install "ai-rag-common-framework[mcp]"
-  ```
-- **External services**: None required for this demo.
+## Who it is for
 
-### Running the Example
+- **Developers** building RAG systems, agents or AI microservices who want typed building blocks instead of glue code.
+- **Tech Leads and Architects** who need predictable behavior, a small dependency surface, swappable storage and clear failure modes.
+- **Engineering Directors** evaluating a foundation that reduces vendor lock-in, keeps data under your control (embedded SQLite or your own PostgreSQL), and ships with security, cost and observability controls from day one.
 
-Run the existing demo script directly from the repository root:
+---
+
+## Quickstart
+
+Requires Python 3.11 or newer.
 
 ```bash
-python examples/basic/simple_rag_demo.py
+pip install "ai-rag-common-framework[mcp]"
 ```
 
-*(Alternatively, you can place the following code in a file named `main.py` and run `python main.py`):*
+This example needs **no API keys and no external services**. It ingests documents, retrieves context, and exposes the pipeline as an MCP tool.
 
 ```python
 import asyncio
 from common_framework import (
-    Document,
-    InMemoryVectorStore,
-    MockEmbeddingProvider,
-    RAGEngine,
-    RecursiveTextSplitter,
-    create_mcp_server,
+    Document, InMemoryVectorStore, MockEmbeddingProvider,
+    RAGEngine, RecursiveTextSplitter, create_mcp_server,
 )
 
 async def main() -> None:
-    print("=== AI RAG Common Framework - RAG Demo ===\n")
-
-    # 1. Initialize RAG Engine components (zero external databases needed!)
-    vector_store = InMemoryVectorStore()
-    embedding_provider = MockEmbeddingProvider(dimension=32)
-    splitter = RecursiveTextSplitter(chunk_size=120, chunk_overlap=20)
-
     engine = RAGEngine(
-        vector_store=vector_store,
-        embedding_provider=embedding_provider,
-        default_splitter=splitter,
+        vector_store=InMemoryVectorStore(),
+        embedding_provider=MockEmbeddingProvider(dimension=32),
+        default_splitter=RecursiveTextSplitter(chunk_size=120, chunk_overlap=20),
     )
 
-    # 2. Ingest sample knowledge base documents
-    sample_docs = [
+    await engine.ingest_documents([
         Document(
             id="doc-arch",
-            content=(
-                "The AI RAG Common Framework uses a hexagonal modular architecture. "
-                "It separates core LLM abstractions, MCP tooling, and vector storage into isolated modules."
-            ),
-            metadata={"category": "architecture", "author": "BuhoZurdo"},
+            content="The framework uses a hexagonal modular architecture that separates "
+                    "LLM abstractions, MCP tooling and vector storage into isolated modules.",
+            metadata={"category": "architecture"},
         ),
-        Document(
-            id="doc-mcp",
-            content=(
-                "Model Context Protocol (MCP) is an open protocol standard that lets LLMs "
-                "securely communicate with external data sources, prompts, and tools via stdio and SSE."
-            ),
-            metadata={"category": "protocols", "author": "Anthropic"},
-        ),
-    ]
+    ])
 
-    print("Ingesting documents into vector store...")
-    chunk_ids = await engine.ingest_documents(sample_docs)
-    print(f"Ingested {len(chunk_ids)} chunks into vector store.\n")
+    for hit in await engine.retrieve("What is the architecture?", top_k=1):
+        print(f"{hit.score:.2f}  {hit.document.content}")
 
-    # 3. Retrieve relevant context
-    query = "What is the architecture of the framework?"
-    print(f"Query: {query!r}")
-    results = await engine.retrieve(query, top_k=1)
-    for r in results:
-        print(f"Top Result (Score: {r.score:.4f}):\n{r.document.content}\n")
+    # Export the RAG pipeline as an MCP tool in one line
+    server = create_mcp_server(name="rag-service")
+    server.add_tool(engine.as_tool(name="search_docs", description="Search project docs."))
+    print([t.name for t in await server.list_tools()])
 
-    # 4. Export RAG as an MCP Tool in one line!
-    rag_tool = engine.as_tool(
-        name="search_project_docs",
-        description="Search internal project architectural documentation.",
-    )
-    print(f"Generated RAG Tool: {rag_tool.name} (Schema parameters: {list(rag_tool.parameters_schema.get('properties', {}).keys())})")
-
-    # 5. Attach RAG Tool to MCP Server
-    mcp_server = create_mcp_server(name="rag-mcp-service", version="0.3.0-alpha")
-    mcp_server.add_tool(rag_tool)
-    tools = await mcp_server.list_tools()
-    print(f"MCP Server Tools: {[t.name for t in tools]}")
-
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
 ```
 
-### Expected Output
+A runnable version lives in [`examples/basic/simple_rag_demo.py`](examples/basic/simple_rag_demo.py). The mock embedder is for demos and tests only; use a real embedding provider in production.
 
+### Then connect a real model
+
+Local and free with [Ollama](https://ollama.com), or any hosted provider by setting its API key in `.env`:
+
+```python
+import asyncio
+from common_framework import ChatMessage, LLMFactory, Role
+
+async def main() -> None:
+    client = LLMFactory.create("ollama", model="llama3.2")  # or "openai", "gemini", "anthropic", ...
+    reply = await client.complete([ChatMessage(role=Role.USER, content="Say hello in one line.")])
+    print(reply.content)
+
+asyncio.run(main())
 ```
-=== AI RAG Common Framework - RAG Demo ===
 
-Ingesting documents into vector store...
-Ingested 4 chunks into vector store.
+Configuration is read from environment variables or a `.env` file (see `.env.example`):
 
-Query: 'What is the architecture of the framework?'
-Top Result (Score: 1.0000):
-The AI RAG Common Framework uses a hexagonal modular architecture. It separates core LLM abstractions, MCP tooling, and
-
-Generated RAG Tool: search_project_docs (Schema parameters: ['query'])
-MCP Server Tools: ['search_project_docs']
+```env
+DEFAULT_LLM_PROVIDER=gemini
+DEFAULT_LLM_MODEL=gemini-2.5-flash
+GEMINI_API_KEY=<your-key>
 ```
+
+Run `ai-rag doctor` at any time to check your Python version, settings, API keys, local model reachability and optional dependencies.
 
 ---
 
-## Paths by Need
+## Architecture at a glance
 
-Use this navigation guide to locate the appropriate documentation, code, or guide based on your current goal:
-
-| I want to... (Quiero…) | Start here (Empieza aquí) | What you'll find (Qué encontrarás) |
-|---|---|---|
-| **Test the project without external services** | [First Run](#first-run-in-memory-rag--mcp-tool) and [CLI REPL](#6-command-line-interface-ai-rag) | In-memory RAG pipeline, interactive developer playground (`ai-rag repl`), and zero-credential walkthroughs. |
-| **Understand system design and architecture** | [System Philosophy & Design](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-01-01-system-philosophy-and-design) | Hexagonal architecture, boundary decoupling, and patterns for RAG and autonomous agents. |
-| **Solve a documented use case** | [Practical & Advanced Recipes](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-04-01-practical-and-advanced-recipes) | Code recipes for hybrid retrieval, multi-agent supervision, code sandboxing, and FastAPI integration. |
-| **Configure LLM and storage integrations** | [Configuration](#quick-configuration) and [Environments Guide](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-02-02-installation-configuration-and-environments) | `.env` variables for Gemini, OpenAI, Anthropic, Ollama, SQLite, and PostgreSQL (`pgvector`). |
-| **Diagnose environment and operational limits** | [Diagnostics & Operational Limits](#diagnostics-and-operational-limits) | Built-in `ai-rag doctor` health checks, known failure modes, and the [Troubleshooting Runbook](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-05-02-troubleshooting-and-production-runbook). |
-| **Contribute or run the test suite** | [Development & Testing](#development--testing) and [Testing & CI Guide](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-04-02-testing-mocking-and-cicd) | Editable installation, running `pytest` with coverage, and [GitHub Issues](https://github.com/buhozurdo/ai-rag-common-framework/issues). |
-
----
-
-## Diagnostics and Operational Limits
-
-### Environment Health Check (`ai-rag doctor`)
-
-The framework includes a diagnostic command to inspect your environment, configuration, and dependencies before running services:
-
-```bash
-# Standard console diagnostic check
-ai-rag doctor
-
-# Machine-readable JSON output for CI/CD pipelines
-ai-rag doctor --json
-
-# Run diagnostics without network reachability probes
-ai-rag doctor --no-network
+```mermaid
+flowchart LR
+    App[Your application / FastAPI / CLI] --> RAG[RAGEngine]
+    App --> Agents[ReActAgent / AgentSupervisor / StateGraph]
+    App --> MCP[MCP server and client]
+    RAG --> LLM[Unified LLM client<br/>failover, cache, structured output]
+    Agents --> LLM
+    RAG --> Store[(Vector store<br/>In-memory / SQLite / PostgreSQL)]
+    Agents --> Tools[Tool registry]
+    MCP --> Tools
+    LLM --> Providers[OpenAI, Gemini, Anthropic, Ollama, ...]
+    Guard[Guardrails and observability] -.-> LLM
+    Guard -.-> Agents
 ```
 
-*(If running directly from source without entry point scripts installed, invoke via `python -m common_framework.cli doctor`).*
-
-#### What `doctor` Verifies
-Based on `src/common_framework/cli/doctor.py`, the diagnostic engine checks:
-1. **Python Version**: Confirms Python runtime is $\ge 3.11$.
-2. **Settings Schema**: Validates that framework settings load without schema or type errors.
-3. **API Keys**: Inspects presence of configured credentials for Google Gemini, OpenAI, Anthropic, and Cohere (masks values; issues a warning if absent).
-4. **Local LLM Reachability**: Tests HTTP reachability of local Ollama/LocalAI endpoints (default: `http://localhost:11434/api/tags`), unless `--no-network` is specified.
-5. **Filesystem Write Access**: Tests read/write/delete permissions in the working directory for SQLite database files and cache persistence.
-6. **Resource & Byte Efficiency**: Samples active and peak memory allocation via `tracemalloc`.
-7. **Optional Dependencies**: Detects whether optional packages (`fastapi`, `uvicorn`, and `mcp`) are installed.
-
-### Documented Limits & Operational Boundaries
-
-The following operational constraints and failure modes are documented in the repository and the [Production Troubleshooting Runbook](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-05-02-troubleshooting-and-production-runbook):
-
-- **SQLite Write Concurrency**: SQLite serializes write operations. Under concurrent write spikes, transactions may raise `sqlite3.OperationalError: database is locked`. The embedded `SQLiteVectorStore` configures WAL mode, but high-concurrency multi-writer environments should increase `busy_timeout` or use `PostgresVectorStore`.
-- **SSRF Restrictions**: The framework enforces Server-Side Request Forgery protection (`validate_provider_base_url`), blocking cloud metadata IP addresses (`169.254.169.254`, `metadata.google.internal`) and link-local ranges (`169.254.0.0/16`, `fe80::/10`).
-- **Structured Output Schema Drift**: If an upstream model returns non-conforming JSON or conversational wrapping, a `StructuredOutputError` occurs. Lowering temperature (e.g., `temperature=0.0`) and using flat Pydantic models minimizes schema divergence.
-- **Provider Rate Limits**: Upstream provider quotas (HTTP 429) raise `RateLimitError`. Use `FallbackLLMClient` to register secondary candidates and enable `SemanticCache` to avoid duplicate upstream requests.
-- **Optional Feature Isolation**: Modules depending on FastAPI, Uvicorn, MCP, or PostgreSQL require their respective optional extras (`[api]`, `[mcp]`, `[rag]`). Importing them without those dependencies raises explicit `ImportError` or `RuntimeError` messages.
-
----
-
-## Core Architecture & Features
-
-| Pillar | Highlights |
+| Capability | What you get |
 |---|---|
-| **Unified LLM & Resilience** | Async clients for Gemini, OpenAI, Anthropic, Ollama, DeepSeek, Groq, and vLLM; `FallbackLLMClient` with circuit breaking; SSE streaming (`complete_stream()`); `SemanticCache`; Pydantic structured outputs. |
-| **RAG & Vector Storage** | `RAGEngine`; `PostgresVectorStore` (`pgvector` HNSW/IVFFlat, JSONB `@>`, FTS); embedded `SQLiteVectorStore` (SQLite + FTS5); `InMemoryVectorStore` (NumPy BLAS GEMV); Okapi BM25 + Reciprocal Rank Fusion; `MultiQueryStrategy` & `HyDEStrategy`; local & Cohere rerankers. |
-| **Agents & Workflows** | `ReActAgent`, `AgentSupervisor` with shared `AgentBus`, `StateGraph` cyclic/acyclic workflows with `SQLiteCheckpointSaver`, `ConversationBufferMemory`, `VectorMemory`, and Human-in-the-Loop (HITL) approval hooks. |
-| **Tooling & MCP 2.x** | Universal `@tool` decorator with Pydantic JSON schema generation, `FrameworkMCPServer` and `FrameworkMCPClient` (stdio & SSE), and single-line `as_tool()` export. |
-| **Security & Guardrails** | Sandboxed `CodeInterpreter` subprocesses, `PromptGuardrail` injection detection, `PIISanitizer` redaction, SSRF URL validation, and path-traversal guards. |
-| **Observability & Eval** | `TokenCostTracker`, zero-dependency `PrometheusRegistry` (`/metrics`), W3C `traceparent` spans, `RAGTriadEvaluator`, and `HallucinationDetector`. |
-| **Developer CLI** | `ai-rag` / `rag-mcp` with `doctor`, interactive `repl`, `init` project scaffolding, and `run-mcp`. |
+| **LLM and resilience** | Async clients for 7 provider families, `FallbackLLMClient` with circuit breaking, streaming, `SemanticCache`, multimodal messages, native tool calling, Pydantic structured outputs. |
+| **RAG and storage** | `RAGEngine`; `InMemoryVectorStore`, embedded `SQLiteVectorStore` (FTS5), `PostgresVectorStore` (pgvector, HNSW/IVFFlat, JSONB filters); BM25 plus Reciprocal Rank Fusion hybrid search; HyDE and multi-query; rerankers; collections for multi-tenancy. |
+| **Agents and workflows** | `ReActAgent`, `AgentSupervisor`, `StateGraph` with `SQLiteCheckpointSaver`, pause-and-resume via `interrupt_before` / `interrupt_after`, conversation and vector memory, human approval hooks. |
+| **Tools and MCP** | `@tool` decorator with automatic JSON schemas, MCP server and client (stdio and SSE), one-line `engine.as_tool()`. |
+| **Security** | `PromptGuardrail`, `PIISanitizer`, sandboxed `CodeInterpreter`, SSRF URL validation, path-traversal guards, optional API-key auth on the MCP mount. |
+| **Observability and quality** | `TokenCostTracker`, Prometheus-format metrics, W3C `traceparent` tracing, `RAGTriadEvaluator`, `HallucinationDetector`. |
+| **Developer CLI** | `ai-rag doctor`, `repl`, `init` (project scaffolding), `run-mcp`, `version`. |
+
+### How it differs from full-stack orchestration frameworks
+
+This project is deliberately a **toolkit, not a platform**: fewer abstractions, a small dependency tree, and plain typed Python you can step through in a debugger. If you are moving existing code, see the [migration guide](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-04-03-migration-from-langchain-and-llamaindex).
 
 ---
 
-## Installation & Extras
+## Production readiness
 
-Install the core package from [PyPI](https://pypi.org/project/ai-rag-common-framework/):
+| Area | What to know |
+|---|---|
+| **Storage** | `SQLiteVectorStore` suits single-node services. SQLite serializes writes, so for many concurrent writers use `PostgresVectorStore`. |
+| **Resilience** | Register several providers in `FallbackLLMClient`; upstream rate limits (HTTP 429) surface as `RateLimitError`. Pair with `SemanticCache` to avoid duplicate calls. |
+| **Structured output** | Models can return non-conforming JSON, which raises `StructuredOutputError`. Use `temperature=0.0` and flat Pydantic models to reduce it. |
+| **Security** | Provider URLs are validated against SSRF (cloud metadata and link-local ranges are blocked). Treat retrieved documents as untrusted input; the default RAG prompt already instructs the model to do so. |
+| **Optional extras** | API, MCP and PostgreSQL features need their extras installed; importing without them raises an explicit error. |
+| **Versioning** | The project follows [Semantic Versioning](https://semver.org/) and is currently on the `0.x` line, so minor releases may include API changes. Pin a version in production and read the [Changelog](CHANGELOG.md) before upgrading. |
+| **Quality** | MIT licensed, with an automated test suite of 440+ tests run in CI. |
+
+The [Production Runbook](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-05-02-troubleshooting-and-production-runbook) and [Enterprise Architecture guide](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-05-01-enterprise-architecture-slas-observability-and-finops) cover SLAs, observability and FinOps in depth.
+
+---
+
+## Installation options
 
 ```bash
 pip install ai-rag-common-framework
 ```
 
-Or install the specific feature bundles required for your deployment:
-
-| Extra | Command | Includes |
+| Extra | Command | Adds |
 |---|---|---|
-| **API Gateway** | `pip install "ai-rag-common-framework[api]"` | `fastapi>=0.115.0`, `uvicorn>=0.30.0` |
-| **MCP 2.x** | `pip install "ai-rag-common-framework[mcp]"` | `mcp>=1.0.0` |
-| **Vector / Postgres** | `pip install "ai-rag-common-framework[rag]"` | `pgvector>=0.3.0`, `asyncpg>=0.29.0`, `numpy>=1.26.0` |
-| **Testing** | `pip install "ai-rag-common-framework[test]"` | `pytest>=8.0.0`, `pytest-asyncio>=0.24.0`, `pytest-cov>=5.0.0`, `numpy>=1.26.0` |
-| **All Features** | `pip install "ai-rag-common-framework[all]"` | Installs `[mcp,api,rag,test]` |
-| **Development** | `pip install "ai-rag-common-framework[dev]"` | Alias for `[all]` |
+| API gateway | `pip install "ai-rag-common-framework[api]"` | FastAPI, Uvicorn |
+| MCP | `pip install "ai-rag-common-framework[mcp]"` | MCP SDK (2.x) |
+| Vector / PostgreSQL | `pip install "ai-rag-common-framework[rag]"` | pgvector, asyncpg, NumPy |
+| Everything | `pip install "ai-rag-common-framework[all]"` | `mcp`, `api`, `rag` and test tooling |
 
 ---
 
-## Quick Configuration
+## Usage examples
 
-Create a `.env` file in your project root (see `.env.example`):
-
-```env
-FRAMEWORK_ENV=development
-LOG_LEVEL=INFO
-
-# Default LLM Provider (gemini, openai, anthropic, ollama, deepseek, groq, vllm)
-DEFAULT_LLM_PROVIDER=gemini
-DEFAULT_LLM_MODEL=gemini-2.5-flash
-
-# API Keys
-GEMINI_API_KEY=your_gemini_api_key
-OPENAI_API_KEY=your_openai_api_key
-ANTHROPIC_API_KEY=your_anthropic_api_key
-```
-
----
-
-## Usage Examples
-
-### 1. Unified LLM with Structured Outputs & Fallbacks
+### 1. Structured outputs with provider failover
 
 ```python
 import asyncio
 from pydantic import BaseModel, Field
-from common_framework import (
-    LLMFactory,
-    FallbackLLMClient,
-    ChatMessage,
-    Role,
-)
+from common_framework import ChatMessage, FallbackLLMClient, LLMFactory, Role
 
 class ArticleSummary(BaseModel):
     title: str
@@ -270,125 +181,99 @@ class ArticleSummary(BaseModel):
     sentiment: str = Field(description="positive, neutral, or negative")
 
 async def main() -> None:
-    primary = LLMFactory.create("openai", model="gpt-4o-mini")
-    backup = LLMFactory.create("gemini", model="gemini-2.5-flash")
-    client = FallbackLLMClient(clients=[primary, backup])
-
-    messages = [
-        ChatMessage(
-            role=Role.USER,
-            content="Summarize: AI RAG Common Framework delivers modular RAG, MCP tools, and multi-agent workflows.",
-        )
-    ]
-
+    client = FallbackLLMClient(clients=[
+        LLMFactory.create("openai", model="gpt-4o-mini"),
+        LLMFactory.create("gemini", model="gemini-2.5-flash"),
+    ])
     result: ArticleSummary = await client.structured_complete(
-        messages=messages,
+        messages=[ChatMessage(role=Role.USER, content="Summarize: modular RAG, MCP tools and agent workflows.")],
         response_model=ArticleSummary,
     )
     print(result.title, result.key_points, result.sentiment)
 
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
 ```
 
-### 2. Embedded SQLite Vector Store with FTS5 Hybrid Search
+### 2. Embedded SQLite vector store with hybrid search
 
 ```python
 import asyncio
 from common_framework import RAGEngine, SQLiteVectorStore
 
 async def main() -> None:
-    # Single-file ACID vector store with FTS5 BM25 keyword index
-    vector_store = SQLiteVectorStore(db_path="knowledge.db")
-    engine = RAGEngine(vector_store=vector_store)
-
+    engine = RAGEngine(vector_store=SQLiteVectorStore(db_path="knowledge.db"))
     await engine.ingest_texts([
-        "Authentication is handled via Bearer JWT tokens in the HTTP Authorization header.",
-        "Rate limits are enforced using an in-memory token bucket algorithm with 60 req/min.",
-        "Database backups execute nightly at 03:00 UTC to an isolated S3 bucket.",
+        "Authentication is handled via Bearer JWT tokens in the Authorization header.",
+        "Database backups run nightly at 03:00 UTC to an isolated bucket.",
     ])
+    # retrieve() returns ranked chunks; query() adds an LLM-written, source-cited answer
+    for hit in await engine.retrieve("How is authentication implemented?", mode="hybrid", top_k=2):
+        print(f"{hit.score:.3f}  {hit.document.content}")
 
-    response = await engine.query(
-        "How is user authentication implemented?",
-        mode="hybrid",
-        top_k=2,
-    )
-    print(response.answer)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
 ```
 
-### 3. Stateful Workflow Orchestration (`StateGraph`)
+### 3. Stateful workflow with human-in-the-loop pause and resume
 
 ```python
 import asyncio
-from common_framework import END, START, StateGraph
+from common_framework import END, START, SQLiteCheckpointSaver, StateGraph
 
-def fetch_data(state: dict) -> dict:
-    return {"raw_data": f"Processed: {state['query']}"}
-
-def analyze_risk(state: dict) -> dict:
+def analyze(state: dict) -> dict:
     return {"risk_score": 85}
 
-def router(state: dict) -> str:
+def route(state: dict) -> str:
     return "high_risk" if state["risk_score"] > 50 else "low_risk"
 
-def flag_review(state: dict) -> dict:
-    return {"status": "Escalated for manual compliance review"}
+def escalate(state: dict) -> dict:
+    return {"status": "Escalated for manual review"}
 
-def auto_approve(state: dict) -> dict:
+def approve(state: dict) -> dict:
     return {"status": "Auto-approved"}
 
 async def main() -> None:
     graph = (
-        StateGraph()
-        .add_node("fetch", fetch_data)
-        .add_node("analyze", analyze_risk)
-        .add_node("flag_review", flag_review)
-        .add_node("auto_approve", auto_approve)
-        .add_edge(START, "fetch")
-        .add_edge("fetch", "analyze")
-        .add_conditional_edges("analyze", router, {
-            "high_risk": "flag_review",
-            "low_risk": "auto_approve",
-        })
-        .add_edge("flag_review", END)
-        .add_edge("auto_approve", END)
+        StateGraph(interrupt_before=["escalate"])  # pause for a human before this node
+        .add_node("analyze", analyze)
+        .add_node("escalate", escalate)
+        .add_node("approve", approve)
+        .add_edge(START, "analyze")
+        .add_conditional_edges("analyze", route, {"high_risk": "escalate", "low_risk": "approve"})
+        .add_edge("escalate", END)
+        .add_edge("approve", END)
     )
+    saver = SQLiteCheckpointSaver("workflow.db")
 
-    result = await graph.run({"query": "Audit Q3 numbers"})
-    print(result.state)
+    paused = await graph.run({"query": "Audit Q3"}, checkpointer=saver, thread_id="case-42")
+    print(paused.interrupted, paused.interrupted_at)  # True escalate
 
-if __name__ == "__main__":
-    asyncio.run(main())
+    # Later (even from another process): resume the same thread
+    done = await graph.run(checkpointer=saver, thread_id="case-42")
+    print(done.state["status"])
+
+asyncio.run(main())
 ```
 
-### 4. Sandboxed Python Code Interpreter
+### 4. Sandboxed code execution
 
 ```python
 import asyncio
 from common_framework import CodeInterpreter
 
 async def main() -> None:
-    interpreter = CodeInterpreter(timeout=5.0)
-    result = await interpreter.run(
-        "import statistics\n"
-        "data = [10.2, 14.5, 18.9, 22.1, 35.6]\n"
-        "print(f'Mean: {statistics.mean(data):.2f}, Stdev: {statistics.stdev(data):.2f}')"
+    result = await CodeInterpreter(timeout=5.0).run(
+        "import statistics\nprint(statistics.mean([10.2, 14.5, 18.9]))"
     )
     print(result.stdout)
 
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
 ```
 
-### 5. FastAPI Microservice with RAG & Authenticated MCP
+### 5. FastAPI service with RAG routes and an authenticated MCP endpoint
 
 ```python
 from common_framework import RAGEngine, create_app, create_mcp_server
 
-rag = RAGEngine()
 mcp = create_mcp_server(name="gateway-mcp")
 
 @mcp.tool(name="status", description="Get cluster health status")
@@ -398,63 +283,40 @@ def get_status() -> dict[str, str]:
 app = create_app(
     title="AI Knowledge Gateway",
     enable_rag_routes=True,
-    rag_engine=rag,
+    rag_engine=RAGEngine(),
     mcp_server=mcp,
     mcp_prefix="/mcp",
-    mcp_api_key="secret-token",
+    mcp_api_key="<your-secret-token>",  # load from an environment variable in real deployments
 )
-
 # Run with: uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-### 6. Command-Line Interface (`ai-rag`)
+### 6. Command line
 
 ```bash
-ai-rag doctor                          # Check environment, API keys, and services
-ai-rag doctor --json                   # Machine-readable diagnostics for CI/CD
-ai-rag repl                            # Launch interactive playground
-ai-rag init --dir ./my_ai_service      # Scaffold a starter microservice
-ai-rag run-mcp --transport stdio       # Run standalone MCP server (stdio or sse)
-ai-rag version                         # Print installed package version
+ai-rag doctor                       # check environment, keys and services (add --json for CI)
+ai-rag repl                         # interactive playground
+ai-rag init --dir ./my_ai_service   # scaffold a starter microservice
+ai-rag run-mcp --transport stdio    # run a standalone MCP server (stdio or sse)
 ```
 
 ---
 
-## Development & Testing
+## Learn more
 
-To set up a local development environment and run the test suite:
+| I want to... | Go to |
+|---|---|
+| Understand the design | [System philosophy and design](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-01-01-system-philosophy-and-design) |
+| Build my first RAG app | [Quickstart guide](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-02-01-quickstart-your-first-rag) |
+| Find a recipe for my use case | [Practical and advanced recipes](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-04-01-practical-and-advanced-recipes) |
+| Configure providers and storage | [Installation, configuration and environments](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-02-02-installation-configuration-and-environments) |
+| Run it in production | [Enterprise architecture, SLAs and observability](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-05-01-enterprise-architecture-slas-observability-and-finops) |
+| Fix a problem | [Troubleshooting runbook](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-05-02-troubleshooting-and-production-runbook) |
+| See what changed | [Changelog](CHANGELOG.md) |
+| Contribute | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
-```bash
-git clone https://github.com/buhozurdo/ai-rag-common-framework.git
-cd ai-rag-common-framework
-pip install -e ".[dev]"
-
-# Run tests
-python -m pytest tests/ -v
-
-# Run tests with coverage
-python -m pytest tests/ --cov=common_framework
-```
-
-### Contributing & Reporting Issues
-- **Bug Reports & Feature Requests**: Submit an issue with clear reproduction steps at [GitHub Issues](https://github.com/buhozurdo/ai-rag-common-framework/issues).
-- **Proposing Code Changes**: Fork the repository, create a descriptive branch, ensure tests pass, and open a Pull Request at [GitHub Pull Requests](https://github.com/buhozurdo/ai-rag-common-framework/pulls).
-- **Community & Governance**: The project uses standard GitHub collaboration workflows. No informal chat rooms, response SLAs, or private support tiers are maintained.
-
----
-
-## Next Steps & Documentation
-
-1. **Run the demo**: Execute `python examples/basic/simple_rag_demo.py` to see the in-memory RAG pipeline and MCP tool generator in action.
-2. **Validate your environment**: Run `ai-rag doctor` to check your configuration and optional dependencies.
-3. **Explore documentation & roadmap**:
-   - **[GitHub Wiki](https://github.com/buhozurdo/ai-rag-common-framework/wiki)** — Comprehensive guides in [English](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-Home) and [Español](https://github.com/buhozurdo/ai-rag-common-framework/wiki/es-Home).
-   - **[API Cheat Sheet](https://github.com/buhozurdo/ai-rag-common-framework/wiki/en-API-CHEATSHEET)** — Quick syntax reference for core classes and functions.
-   - **[Changelog](CHANGELOG.md)** — Release history and migration notes.
-   - **[Roadmap](ROADMAP.md)** — Release train model and milestone plans.
-
----
+Report bugs and request features on [GitHub Issues](https://github.com/buhozurdo/ai-rag-common-framework/issues).
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE).
