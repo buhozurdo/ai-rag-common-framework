@@ -10,7 +10,7 @@ import copy
 import inspect
 import time
 import uuid
-from typing import Any, Callable, Coroutine, Optional, Union, TYPE_CHECKING
+from typing import Any, Callable, Coroutine, Optional, Sequence, Union, TYPE_CHECKING
 from pydantic import BaseModel, Field
 
 from common_framework.core._async import run_sync
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 START = "__start__"
 END = "__end__"
+INTERRUPT_KEY = "__interrupt__"
 
 
 class WorkflowStep(BaseModel):
@@ -37,6 +38,10 @@ class WorkflowResult(BaseModel):
     steps: list[WorkflowStep] = Field(default_factory=list)
     iterations: int = 0
     completed: bool = True
+    interrupted: bool = False
+    interrupt_type: Optional[str] = Field(default=None, description="'before' or 'after' when interrupted.")
+    interrupted_at: Optional[str] = Field(default=None, description="Node that triggered the interrupt.")
+    thread_id: Optional[str] = Field(default=None, description="Checkpoint thread to pass back to resume.")
 
 
 NodeCallable = Callable[[dict[str, Any]], Union[dict[str, Any], Coroutine[Any, Any, dict[str, Any]]]]
@@ -46,8 +51,16 @@ RouterCallable = Callable[[dict[str, Any]], Union[str, Coroutine[Any, Any, str]]
 class StateGraph:
     """Stateful directed graph coordinating node executions and routing transitions."""
 
-    def __init__(self, state_schema: Optional[type[BaseModel]] = None) -> None:
+    def __init__(
+        self,
+        state_schema: Optional[type[BaseModel]] = None,
+        interrupt_before: Optional[Sequence[str]] = None,
+        interrupt_after: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Create a graph, optionally pausing before/after the named nodes (requires a checkpointer)."""
         self.state_schema = state_schema
+        self.interrupt_before: set[str] = set(interrupt_before or ())
+        self.interrupt_after: set[str] = set(interrupt_after or ())
         self._nodes: dict[str, NodeCallable] = {}
         self._edges: dict[str, str] = {}
         self._conditional_edges: dict[str, tuple[RouterCallable, Optional[dict[str, str]]]] = {}
@@ -90,6 +103,10 @@ class StateGraph:
         if self._entry_point not in self._nodes:
             raise ValueError(f"Entry point '{self._entry_point}' is not registered in graph nodes.")
 
+        for name in sorted(self.interrupt_before | self.interrupt_after):
+            if name not in self._nodes:
+                raise ValueError(f"Interrupt node '{name}' is not registered in graph nodes.")
+
         for src, dst in self._edges.items():
             if src not in self._nodes:
                 raise ValueError(f"Edge source '{src}' is not registered in graph nodes.")
@@ -127,23 +144,57 @@ class StateGraph:
         """Execute the workflow asynchronously from entry point to END with optional checkpointing."""
         self.validate()
 
+        if (self.interrupt_before or self.interrupt_after) and checkpointer is None:
+            raise ValueError("interrupt_before/interrupt_after require a checkpointer to persist paused state.")
+
         effective_thread_id = thread_id or str(uuid.uuid4())
         state: dict[str, Any] = {}
+        current_node: Optional[str] = self._entry_point
+        base_step = 0
+        skip_interrupt_before: Optional[str] = None
 
         # Resume from checkpoint if thread_id has an existing checkpoint and no initial_state provided
         if checkpointer and thread_id:
             latest_chk = checkpointer.get(thread_id)
             if latest_chk is not None:
                 state.update(latest_chk.state)
+                marker = state.pop(INTERRUPT_KEY, None)
+                if marker:
+                    # Paused run: continue exactly where it stopped (state edits arrive via initial_state)
+                    base_step = latest_chk.step
+                    current_node = marker.get("next")
+                    if marker.get("type") == "before":
+                        skip_interrupt_before = current_node
 
         if initial_state:
             state.update(initial_state)
 
         steps: list[WorkflowStep] = []
-        current_node: Optional[str] = self._entry_point
         iterations = 0
 
+        def interrupted_result(kind: str, node: str) -> WorkflowResult:
+            return WorkflowResult(
+                state=state,
+                steps=steps,
+                iterations=iterations,
+                completed=False,
+                interrupted=True,
+                interrupt_type=kind,
+                interrupted_at=node,
+                thread_id=effective_thread_id,
+            )
+
         while current_node and current_node != END and iterations < max_steps:
+            if current_node in self.interrupt_before and current_node != skip_interrupt_before:
+                checkpointer.save(
+                    thread_id=effective_thread_id,
+                    node=current_node,
+                    step=base_step + iterations,
+                    state={**copy.deepcopy(state), INTERRUPT_KEY: {"type": "before", "next": current_node}},
+                )
+                return interrupted_result("before", current_node)
+            skip_interrupt_before = None
+
             iterations += 1
             node_fn = self._nodes.get(current_node)
             if not node_fn:
@@ -165,16 +216,7 @@ class StateGraph:
             )
             steps.append(step_record)
 
-            if checkpointer:
-                checkpointer.save(
-                    thread_id=effective_thread_id,
-                    node=current_node,
-                    step=iterations,
-                    state=copy.deepcopy(state),
-                )
-
-            if checkpoint_callback:
-                await self._invoke_callable(checkpoint_callback, current_node, copy.deepcopy(state))
+            executed_node = current_node
 
             # Determine next node transition
             if current_node in self._conditional_edges:
@@ -190,12 +232,31 @@ class StateGraph:
                 # Terminal node with no outgoing edges defaults to END
                 current_node = END
 
+            pause_after = executed_node in self.interrupt_after and current_node != END
+            if checkpointer:
+                saved_state = copy.deepcopy(state)
+                if pause_after:
+                    saved_state[INTERRUPT_KEY] = {"type": "after", "next": current_node}
+                checkpointer.save(
+                    thread_id=effective_thread_id,
+                    node=executed_node,
+                    step=base_step + iterations,
+                    state=saved_state,
+                )
+
+            if checkpoint_callback:
+                await self._invoke_callable(checkpoint_callback, executed_node, copy.deepcopy(state))
+
+            if pause_after:
+                return interrupted_result("after", executed_node)
+
         completed = (current_node == END)
         return WorkflowResult(
             state=state,
             steps=steps,
             iterations=iterations,
             completed=completed,
+            thread_id=effective_thread_id,
         )
 
     def run_sync(
