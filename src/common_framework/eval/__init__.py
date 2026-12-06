@@ -6,6 +6,8 @@ from common_framework.eval.hallucination import (
     SentenceClaim,
 )
 from common_framework.eval.triad import (
+    EvaluationMode,
+    LLMJudgeVerdict,
     RAGTriadEvaluator,
     RAGTriadScore,
 )
@@ -14,6 +16,8 @@ __all__ = [
     "SentenceClaim",
     "HallucinationReport",
     "HallucinationDetector",
+    "EvaluationMode",
+    "LLMJudgeVerdict",
     "RAGTriadScore",
     "RAGTriadEvaluator",
 ]

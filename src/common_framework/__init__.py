@@ -99,6 +99,8 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "HallucinationDetector": ("common_framework.eval.hallucination", "HallucinationDetector"),
     "HallucinationReport": ("common_framework.eval.hallucination", "HallucinationReport"),
     "SentenceClaim": ("common_framework.eval.hallucination", "SentenceClaim"),
+    "EvaluationMode": ("common_framework.eval.triad", "EvaluationMode"),
+    "LLMJudgeVerdict": ("common_framework.eval.triad", "LLMJudgeVerdict"),
     "RAGTriadEvaluator": ("common_framework.eval.triad", "RAGTriadEvaluator"),
     "RAGTriadScore": ("common_framework.eval.triad", "RAGTriadScore"),
     # Guardrails
