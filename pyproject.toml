@@ -4,9 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-rag-common-framework"
-version = "0.25.0"
+version = "0.25.1"
 description = "A lightweight, modular, zero-bloat foundation framework for RAG, MCP servers, and modern AI workflows."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [
     { name = "BuhoZurdo Team" }
