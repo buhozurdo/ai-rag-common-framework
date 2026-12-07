@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file following [Keep 
 
 ---
 
+## [v0.25.0] - 2026-12-06
+
+### Added
+- **LLM-as-a-Judge Evaluation Mode (`FEAT-52`):** Extended `RAGTriadEvaluator` (`src/common_framework/eval/triad.py`) with optional LLM-backed evaluation via `BaseLLMClient.structured_complete()` and the `LLMJudgeVerdict` Pydantic schema, supporting `"auto"`, `"heuristic"`, and `"llm_judge"` modes (`EvaluationMode`), configurable `judge_model`, `judge_temperature`, `fallback_to_heuristic`, `evaluate_async()`, and bounded-concurrency `evaluate_batch_async()` with sibling task cancellation on failure.
+- **Public Exports:** Exported `EvaluationMode` and `LLMJudgeVerdict` from `common_framework` and `common_framework.eval`.
+- **Test Suite:** Expanded `tests/test_eval.py` (19 tests total) covering mode validation, semantic paraphrase evaluation, unrounded grounding threshold checks, empty context handling, `run_sync` execution inside/outside active event loops, `fallback_to_heuristic`, `asyncio.to_thread` offloading for async heuristic paths, and bounded batch concurrency with sibling cancellation.
+
+### Changed
+- **Version Bump:** `0.24.0` -> `0.25.0`.
+- **Documentation:** Reorganized `README.md` around problem statement, audience, zero-credential quickstart, navigation paths, `ai-rag doctor` diagnostics, and operational limits; removed obsolete `ROADMAP.md`.
+- **HTTP Client Loop Documentation:** Documented caller-managed `httpx.AsyncClient` cross-loop restrictions in `HttpClientMixin._get_client()`, `RAGTriadEvaluator.evaluate()`, and `RAGTriadEvaluator.evaluate_batch()`.
+
+---
+
 ## [v0.24.0] - 2026-12-01
 
 ### Added
