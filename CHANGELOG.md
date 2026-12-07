@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file following [Keep 
 
 ---
 
+## [v0.25.1] - 2026-12-06
+
+### Fixed
+- **PyPI License Metadata (`pyproject.toml`):** Added PEP 639 `license = "MIT"` and `license-files = ["LICENSE"]` fields under `[project]` so PyPI and package metadata consumers properly report the MIT license instead of missing/null.
+
+### Changed
+- **Version Bump:** `0.25.0` -> `0.25.1`.
+
+---
+
 ## [v0.25.0] - 2026-12-06
 
 ### Added
