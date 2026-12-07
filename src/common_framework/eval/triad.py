@@ -261,7 +261,12 @@ class RAGTriadEvaluator:
             if not self.fallback_to_heuristic:
                 raise
             logger.warning("LLM judge evaluation failed (%s); falling back to heuristic mode.", exc)
-            fallback_score = self._evaluate_heuristic(query=query, context=context, answer=answer)
+            fallback_score = await asyncio.to_thread(
+                self._evaluate_heuristic,
+                query=query,
+                context=context,
+                answer=answer,
+            )
             fallback_score.details["mode"] = "heuristic_fallback"
             fallback_score.details["judge_error"] = str(exc)
             return fallback_score
@@ -272,7 +277,7 @@ class RAGTriadEvaluator:
         composite = self._compute_composite(context_rel, groundedness, answer_rel)
 
         is_grounded = (
-            groundedness >= self.detector.min_overall_grounding
+            verdict.groundedness >= self.detector.min_overall_grounding
             and len(verdict.unsupported_claims) == 0
         )
         passed = composite >= self.pass_threshold and is_grounded
@@ -305,7 +310,7 @@ class RAGTriadEvaluator:
         """Asynchronously run the RAG Triad assessment using the configured evaluation mode."""
         if self.resolved_mode == "llm_judge":
             return await self._evaluate_llm_judge(query=query, context=context, answer=answer)
-        return self._evaluate_heuristic(query=query, context=context, answer=answer)
+        return await asyncio.to_thread(self._evaluate_heuristic, query=query, context=context, answer=answer)
 
     def evaluate(
         self,
@@ -313,7 +318,13 @@ class RAGTriadEvaluator:
         context: ContextInput,
         answer: str,
     ) -> RAGTriadScore:
-        """Run the complete RAG Triad assessment on a single generation interaction."""
+        """Run the complete RAG Triad assessment on a single generation interaction.
+
+        Note: In ``llm_judge`` mode, this synchronous wrapper invokes ``run_sync``,
+        which creates or uses a separate event loop. Caller-managed ``httpx.AsyncClient``
+        instances injected into ``llm_client`` must not be reused across event loops;
+        omit ``client=`` to use a loop-scoped internal client or call ``evaluate_async()``.
+        """
         if self.resolved_mode == "llm_judge":
             return run_sync(self._evaluate_llm_judge(query=query, context=context, answer=answer))
         return self._evaluate_heuristic(query=query, context=context, answer=answer)
@@ -353,29 +364,28 @@ class RAGTriadEvaluator:
         """Asynchronously evaluate a batch of records with bounded concurrency."""
         if max_concurrency < 1:
             raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency}")
-
-        if self.resolved_mode == "heuristic":
-            scores = [
-                self._evaluate_heuristic(
-                    query=rec["query"],
-                    context=rec.get("context", ""),
-                    answer=rec["answer"],
-                )
-                for rec in records
-            ]
-            return self._summarize_batch(scores)
+        if not records:
+            return self._summarize_batch([])
 
         semaphore = asyncio.Semaphore(max_concurrency)
 
         async def _eval_one(rec: dict[str, Any]) -> RAGTriadScore:
             async with semaphore:
-                return await self._evaluate_llm_judge(
+                return await self.evaluate_async(
                     query=rec["query"],
                     context=rec.get("context", ""),
                     answer=rec["answer"],
                 )
 
-        scores = list(await asyncio.gather(*(_eval_one(rec) for rec in records)))
+        tasks = [asyncio.create_task(_eval_one(rec)) for rec in records]
+        try:
+            scores = list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return self._summarize_batch(scores)
 
     def evaluate_batch(
@@ -383,7 +393,13 @@ class RAGTriadEvaluator:
         records: list[dict[str, Any]],
         max_concurrency: int = 5,
     ) -> dict[str, Any]:
-        """Evaluate a batch of evaluation records and produce aggregate benchmark metrics."""
+        """Evaluate a batch of evaluation records and produce aggregate benchmark metrics.
+
+        Note: In ``llm_judge`` mode, this synchronous wrapper invokes ``run_sync``.
+        Caller-managed ``httpx.AsyncClient`` instances injected into ``llm_client`` must
+        not be reused across event loops; omit ``client=`` to use a loop-scoped internal
+        client or call ``evaluate_batch_async()`` on the client's event loop.
+        """
         if self.resolved_mode == "llm_judge":
             return run_sync(self.evaluate_batch_async(records, max_concurrency=max_concurrency))
 

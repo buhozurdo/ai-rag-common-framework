@@ -278,6 +278,31 @@ async def test_rag_triad_llm_judge_flags_unsupported_claims_and_empty_context():
     assert score.passed is False
 
 
+async def test_rag_triad_llm_judge_checks_grounding_threshold_before_rounding():
+    from common_framework.eval import LLMJudgeVerdict
+
+    async def _handler(messages, response_model, model, temperature):
+        return LLMJudgeVerdict(
+            context_relevance=0.95,
+            groundedness=0.5996,
+            answer_relevance=0.95,
+            unsupported_claims=[],
+        )
+
+    stub = _StubJudgeLLMClient(_handler)
+    evaluator = RAGTriadEvaluator(llm_client=stub, pass_threshold=0.60)
+
+    score = await evaluator.evaluate_async(
+        query="What is the SLA?",
+        context="Standard uptime is 99.9%.",
+        answer="Standard uptime is 99.9%.",
+    )
+
+    assert score.groundedness == 0.6
+    assert score.details["is_grounded"] is False
+    assert score.passed is False
+
+
 def test_rag_triad_llm_judge_sync_wrapper_outside_event_loop():
     from common_framework.eval import LLMJudgeVerdict
 
@@ -426,3 +451,90 @@ def test_rag_triad_llm_judge_top_level_exports():
     assert TopEvaluator is RAGTriadEvaluator
     assert TopScore is RAGTriadScore
     assert LLMJudgeVerdict.__name__ == "LLMJudgeVerdict"
+
+
+async def test_rag_triad_batch_async_cancels_siblings_on_failure():
+    import asyncio
+    from common_framework.eval import LLMJudgeVerdict
+
+    sibling_started = asyncio.Event()
+    sibling_cancelled = False
+    sibling_finished = False
+
+    async def _handler(messages, response_model, model, temperature):
+        nonlocal sibling_cancelled, sibling_finished
+        prompt = messages[1].content
+        if "boom" in prompt:
+            await sibling_started.wait()
+            raise RuntimeError("Judge call failed")
+        sibling_started.set()
+        try:
+            await asyncio.sleep(5)
+            return LLMJudgeVerdict(context_relevance=1.0, groundedness=1.0, answer_relevance=1.0)
+        except asyncio.CancelledError:
+            sibling_cancelled = True
+            raise
+        finally:
+            sibling_finished = True
+
+    stub = _StubJudgeLLMClient(_handler)
+    evaluator = RAGTriadEvaluator(llm_client=stub)
+
+    records = [
+        {"query": "slow sibling", "context": "ctx", "answer": "ans"},
+        {"query": "boom", "context": "ctx", "answer": "ans"},
+    ]
+
+    with pytest.raises(RuntimeError, match="Judge call failed"):
+        await evaluator.evaluate_batch_async(records, max_concurrency=2)
+
+    assert sibling_cancelled is True
+    assert sibling_finished is True
+
+
+async def test_rag_triad_async_heuristic_paths_offload_to_thread():
+    import threading
+
+    loop_thread_id = threading.get_ident()
+    observed_threads: list[int] = []
+
+    evaluator = RAGTriadEvaluator(mode="heuristic")
+    original = evaluator._evaluate_heuristic
+
+    def _wrapped_heuristic(*args, **kwargs):
+        observed_threads.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    evaluator._evaluate_heuristic = _wrapped_heuristic  # type: ignore[method-assign]
+
+    await evaluator.evaluate_async(
+        query="What is Python?",
+        context="Python is a programming language.",
+        answer="Python is a programming language.",
+    )
+    await evaluator.evaluate_batch_async(
+        [{"query": "What is Python?", "context": "Python is a programming language.", "answer": "Python is a programming language."}]
+    )
+
+    async def _failing_handler(messages, response_model, model, temperature):
+        raise RuntimeError("boom")
+
+    fallback_eval = RAGTriadEvaluator(
+        llm_client=_StubJudgeLLMClient(_failing_handler),
+        fallback_to_heuristic=True,
+    )
+    orig_fb = fallback_eval._evaluate_heuristic
+
+    def _wrapped_fb(*args, **kwargs):
+        observed_threads.append(threading.get_ident())
+        return orig_fb(*args, **kwargs)
+
+    fallback_eval._evaluate_heuristic = _wrapped_fb  # type: ignore[method-assign]
+    await fallback_eval.evaluate_async(
+        query="What is Python?",
+        context="Python is a programming language.",
+        answer="Python is a programming language.",
+    )
+
+    assert len(observed_threads) == 3
+    assert all(tid != loop_thread_id for tid in observed_threads)

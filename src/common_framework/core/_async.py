@@ -64,7 +64,14 @@ class HttpClientMixin:
         return 60.0
 
     def _get_client(self) -> httpx.AsyncClient:
-        """Return the active HTTP client: external injection or internal persistent pool."""
+        """Return the active HTTP client: external injection or internal persistent pool.
+
+        Note: Caller-managed ``httpx.AsyncClient`` instances passed via ``client=`` are
+        bound to the caller's lifecycle and must not reuse pooled connections across
+        different event loops (including synchronous ``run_sync`` wrappers). Omit
+        ``client=`` when cross-loop or synchronous wrapper calls are needed so an
+        internal loop-scoped client is created per event loop.
+        """
         if self._external_client is not None:
             return self._external_client
         try:
