@@ -22,6 +22,8 @@ _OPTIONAL_MODULES = frozenset(
     }
 )
 
+_EVAL_TRIAD_MODULE = "common_framework.eval.triad"
+
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     # Core config & deprecation
     "Settings": ("common_framework.core.config", "Settings"),
@@ -99,10 +101,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "HallucinationDetector": ("common_framework.eval.hallucination", "HallucinationDetector"),
     "HallucinationReport": ("common_framework.eval.hallucination", "HallucinationReport"),
     "SentenceClaim": ("common_framework.eval.hallucination", "SentenceClaim"),
-    "EvaluationMode": ("common_framework.eval.triad", "EvaluationMode"),
-    "LLMJudgeVerdict": ("common_framework.eval.triad", "LLMJudgeVerdict"),
-    "RAGTriadEvaluator": ("common_framework.eval.triad", "RAGTriadEvaluator"),
-    "RAGTriadScore": ("common_framework.eval.triad", "RAGTriadScore"),
+    "EvaluationMode": (_EVAL_TRIAD_MODULE, "EvaluationMode"),
+    "LLMJudgeVerdict": (_EVAL_TRIAD_MODULE, "LLMJudgeVerdict"),
+    "RAGTriadEvaluator": (_EVAL_TRIAD_MODULE, "RAGTriadEvaluator"),
+    "RAGTriadScore": (_EVAL_TRIAD_MODULE, "RAGTriadScore"),
     # Guardrails
     "GuardrailResult": ("common_framework.guardrails.moderation", "GuardrailResult"),
     "GuardrailViolation": ("common_framework.guardrails.moderation", "GuardrailViolation"),

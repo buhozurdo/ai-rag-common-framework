@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Literal, Optional, Sequence, Union
+from typing import Any, Literal, Optional, Sequence
 from pydantic import BaseModel, Field
 
 from common_framework.core._async import run_sync
@@ -16,6 +16,7 @@ from common_framework.rag.models import Document
 logger = logging.getLogger("common_framework.eval.triad")
 
 EvaluationMode = Literal["auto", "heuristic", "llm_judge"]
+ContextInput = str | Sequence[str] | Sequence[Document]
 
 _JUDGE_SYSTEM_PROMPT = """You are an impartial, strict RAG evaluation judge.
 Score the interaction across three independent dimensions on a 0.0 to 1.0 scale:
@@ -122,7 +123,7 @@ class RAGTriadEvaluator:
 
     def _extract_context_text(
         self,
-        context: Union[str, Sequence[str], Sequence[Document]],
+        context: ContextInput,
     ) -> str:
         if isinstance(context, str):
             return context
@@ -191,7 +192,7 @@ class RAGTriadEvaluator:
     def _evaluate_heuristic(
         self,
         query: str,
-        context: Union[str, Sequence[str], Sequence[Document]],
+        context: ContextInput,
         answer: str,
     ) -> RAGTriadScore:
         """Evaluate RAG Triad metrics using deterministic lexical heuristics."""
@@ -239,7 +240,7 @@ class RAGTriadEvaluator:
     async def _evaluate_llm_judge(
         self,
         query: str,
-        context: Union[str, Sequence[str], Sequence[Document]],
+        context: ContextInput,
         answer: str,
     ) -> RAGTriadScore:
         """Evaluate RAG Triad metrics using an LLM judge via structured_complete."""
@@ -298,7 +299,7 @@ class RAGTriadEvaluator:
     async def evaluate_async(
         self,
         query: str,
-        context: Union[str, Sequence[str], Sequence[Document]],
+        context: ContextInput,
         answer: str,
     ) -> RAGTriadScore:
         """Asynchronously run the RAG Triad assessment using the configured evaluation mode."""
@@ -309,7 +310,7 @@ class RAGTriadEvaluator:
     def evaluate(
         self,
         query: str,
-        context: Union[str, Sequence[str], Sequence[Document]],
+        context: ContextInput,
         answer: str,
     ) -> RAGTriadScore:
         """Run the complete RAG Triad assessment on a single generation interaction."""
