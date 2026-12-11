@@ -4,7 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch: # Allows manual runs from the GitHub UI
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
 
 jobs:
   ci:
