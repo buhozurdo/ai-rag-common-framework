@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # Allows manual runs from the GitHub UI
+
+jobs:
+  ci:
+    uses: buhozurdo/.github/.github/workflows/python-ai-ci.yml@main
+    with:
+      python-version: "3.12"
+      pytest-args: "-v --tb=short"
+      test-model: ${{ vars.TEST_MODEL || 'ROUTE_LLM' }}
+    secrets:
+      ABACUS_API_KEY: ${{ secrets.ABACUS_API_KEY }}
