@@ -1,13 +1,13 @@
 # Direct dependencies locked for CI/CD test execution
-fastapi==0.115.8
+fastapi==0.165.0
 httpx==0.28.1
 mcp==2.3.0
-numpy==2.3.2
-pgvector==0.3.6
-pydantic==2.12.0
+numpy==2.4.6
+pgvector==0.5.1
+pydantic==2.14.4
 pydantic-settings==2.7.1
-pytest==8.3.4
-pytest-asyncio==0.25.3
-pytest-cov==6.0.0
-typing-extensions==4.14.1
-uvicorn==0.34.0
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-cov==7.1.0
+typing-extensions==4.16.0
+uvicorn==0.54.0
