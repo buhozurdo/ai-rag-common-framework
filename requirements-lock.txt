@@ -1,6 +1,6 @@
 # Direct dependencies locked for CI/CD test execution
 fastapi==0.165.0
-httpx==0.28.1
+httpx==0.29.0
 mcp==2.3.0
 numpy==2.4.6
 pgvector==0.5.1
