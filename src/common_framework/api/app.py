@@ -161,6 +161,9 @@ def create_app(
     enable_rag_routes: bool = False,
     rag_prefix: str = "/rag",
     rag_api_key: Optional[str] = None,
+    rag_rate_limit_requests: Optional[int] = None,
+    rag_rate_limit_window_seconds: float = 60.0,
+    rag_rate_limit_key_func: Optional[Callable[[Request], str]] = None,
     rag_dependencies: Optional[Sequence[Any]] = None,
     mcp_server: Optional[Any] = None,
     mcp_prefix: str = "/mcp",
@@ -248,6 +251,9 @@ def create_app(
                 engine=rag_engine,
                 prefix=rag_prefix,
                 api_key=rag_api_key,
+                rate_limit_requests=rag_rate_limit_requests,
+                rate_limit_window_seconds=rag_rate_limit_window_seconds,
+                rate_limit_key_func=rag_rate_limit_key_func,
                 dependencies=rag_dependencies,
             )
         )

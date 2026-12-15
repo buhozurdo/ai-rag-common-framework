@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import httpx
 import pytest
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, Request, status
 
 from common_framework.api import create_app, create_rag_router
 from common_framework.core.llm import BaseLLMClient, ChatMessage, ChatResponse, TokenUsage
@@ -256,3 +258,104 @@ async def test_rag_ingest_payload_validation_and_bounds(test_rag_engine):
             json={"texts": ["a" * 100_001]},
         )
         assert res_huge.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_rag_rate_limit_returns_retry_after_and_shared_key_quota(test_rag_engine):
+    """The configured sliding-window quota covers both query and ingestion by API key."""
+    await test_rag_engine.ingest_texts(["Rate limiting protects RAG endpoints."])
+    app = create_app(
+        enable_rag_routes=True,
+        rag_api_key="tenant-key",
+        rag_rate_limit_requests=1,
+        rag_rate_limit_window_seconds=30,
+        rag_engine=test_rag_engine,
+    )
+    transport = httpx.ASGITransport(app=app)
+    headers = {"Authorization": "Bearer tenant-key"}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        first = await client.post("/rag/ingest", headers=headers, json={"texts": ["first"]})
+        blocked = await client.post("/rag/query", headers=headers, json={"query": "rate limiting"})
+
+    assert first.status_code == status.HTTP_201_CREATED
+    assert first.headers["x-ratelimit-limit"] == "1"
+    assert first.headers["x-ratelimit-remaining"] == "0"
+    assert blocked.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+    assert int(blocked.headers["retry-after"]) >= 1
+    assert blocked.headers["x-ratelimit-remaining"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_rag_rate_limit_can_scope_quota_by_authenticated_tenant(test_rag_engine):
+    """An application auth dependency can assign distinct trusted tenant buckets."""
+    async def authenticate_tenant(request: Request) -> None:
+        tenants = {"tenant-a-credential": "tenant-a", "tenant-b-credential": "tenant-b"}
+        tenant_id = tenants.get(request.headers.get("x-tenant-token", ""))
+        if tenant_id is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid tenant credential")
+        request.state.tenant_id = tenant_id
+
+    app = create_app(
+        enable_rag_routes=True,
+        rag_api_key="shared-service-key",
+        rag_dependencies=[Depends(authenticate_tenant)],
+        rag_rate_limit_requests=1,
+        rag_rate_limit_window_seconds=30,
+        rag_rate_limit_key_func=lambda request: request.state.tenant_id,
+        rag_engine=test_rag_engine,
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        headers_a = {"X-API-Key": "shared-service-key", "X-Tenant-Token": "tenant-a-credential"}
+        headers_b = {"X-API-Key": "shared-service-key", "X-Tenant-Token": "tenant-b-credential"}
+        first_a = await client.post("/rag/ingest", headers=headers_a, json={"texts": ["a"]})
+        blocked_a = await client.post("/rag/ingest", headers=headers_a, json={"texts": ["a2"]})
+        first_b = await client.post("/rag/ingest", headers=headers_b, json={"texts": ["b"]})
+
+    assert first_a.status_code == status.HTTP_201_CREATED
+    assert blocked_a.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+    assert first_b.status_code == status.HTTP_201_CREATED
+
+
+@pytest.mark.asyncio
+async def test_rag_rate_limit_does_not_throttle_other_routes(test_rag_engine):
+    """Collection listing is outside the FEAT-48 query/ingest throttle scope."""
+    app = create_app(
+        enable_rag_routes=True,
+        rag_api_key="tenant-key",
+        rag_rate_limit_requests=1,
+        rag_rate_limit_window_seconds=30,
+        rag_engine=test_rag_engine,
+    )
+    transport = httpx.ASGITransport(app=app)
+    headers = {"X-API-Key": "tenant-key"}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        responses = [await client.get("/rag/collections", headers=headers) for _ in range(2)]
+
+    assert all(response.status_code == status.HTTP_200_OK for response in responses)
+
+
+def test_rag_rate_limit_rejects_invalid_configuration():
+    with pytest.raises(ValueError, match="at least 1"):
+        create_rag_router(rate_limit_requests=0)
+    with pytest.raises(ValueError, match="greater than 0"):
+        create_rag_router(rate_limit_requests=1, rate_limit_window_seconds=0)
+
+
+def test_sliding_window_limiter_expires_requests():
+    """A request becomes available again after it leaves the configured window."""
+    import time
+
+    from common_framework.api.middleware.security import SlidingWindowRateLimiter
+
+    limiter = SlidingWindowRateLimiter(max_requests=1, window_seconds=0.02)
+    assert limiter.check("tenant-a")[0] is True
+    assert limiter.check("tenant-a")[0] is False
+    time.sleep(0.03)
+    allowed, remaining, retry_after = limiter.check("tenant-a")
+    assert allowed is True
+    assert remaining == 0
+    assert retry_after == 0
