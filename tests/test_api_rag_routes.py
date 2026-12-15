@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import httpx
 import pytest
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, Request, status
 
 from common_framework.api import create_app, create_rag_router
 from common_framework.core.llm import BaseLLMClient, ChatMessage, ChatResponse, TokenUsage
@@ -256,3 +258,165 @@ async def test_rag_ingest_payload_validation_and_bounds(test_rag_engine):
             json={"texts": ["a" * 100_001]},
         )
         assert res_huge.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_rag_rate_limit_returns_retry_after_and_shared_key_quota(test_rag_engine):
+    """The configured sliding-window quota covers both query and ingestion by API key."""
+    await test_rag_engine.ingest_texts(["Rate limiting protects RAG endpoints."])
+    app = create_app(
+        enable_rag_routes=True,
+        rag_api_key="tenant-key",
+        rag_rate_limit_requests=1,
+        rag_rate_limit_window_seconds=30,
+        rag_engine=test_rag_engine,
+    )
+    transport = httpx.ASGITransport(app=app)
+    headers = {"Authorization": "Bearer tenant-key"}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        first = await client.post("/rag/ingest", headers=headers, json={"texts": ["first"]})
+        blocked = await client.post("/rag/query", headers=headers, json={"query": "rate limiting"})
+
+    assert first.status_code == status.HTTP_201_CREATED
+    assert first.headers["x-ratelimit-limit"] == "1"
+    assert first.headers["x-ratelimit-remaining"] == "0"
+    assert blocked.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+    assert int(blocked.headers["retry-after"]) >= 1
+    assert blocked.headers["x-ratelimit-remaining"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_rag_rate_limit_can_scope_quota_by_authenticated_tenant(test_rag_engine):
+    """An application auth dependency can assign distinct trusted tenant buckets."""
+    async def authenticate_tenant(request: Request) -> None:
+        tenants = {"tenant-a-credential": "tenant-a", "tenant-b-credential": "tenant-b"}
+        tenant_id = tenants.get(request.headers.get("x-tenant-token", ""))
+        if tenant_id is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid tenant credential")
+        request.state.tenant_id = tenant_id
+
+    app = create_app(
+        enable_rag_routes=True,
+        rag_api_key="shared-service-key",
+        rag_dependencies=[Depends(authenticate_tenant)],
+        rag_rate_limit_requests=1,
+        rag_rate_limit_window_seconds=30,
+        rag_rate_limit_key_func=lambda request: request.state.tenant_id,
+        rag_engine=test_rag_engine,
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        headers_a = {"X-API-Key": "shared-service-key", "X-Tenant-Token": "tenant-a-credential"}
+        headers_b = {"X-API-Key": "shared-service-key", "X-Tenant-Token": "tenant-b-credential"}
+        first_a = await client.post("/rag/ingest", headers=headers_a, json={"texts": ["a"]})
+        blocked_a = await client.post("/rag/ingest", headers=headers_a, json={"texts": ["a2"]})
+        first_b = await client.post("/rag/ingest", headers=headers_b, json={"texts": ["b"]})
+
+    assert first_a.status_code == status.HTTP_201_CREATED
+    assert blocked_a.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+    assert first_b.status_code == status.HTTP_201_CREATED
+
+
+@pytest.mark.asyncio
+async def test_rag_rate_limit_does_not_throttle_other_routes(test_rag_engine):
+    """Collection listing is outside the FEAT-48 query/ingest throttle scope."""
+    app = create_app(
+        enable_rag_routes=True,
+        rag_api_key="tenant-key",
+        rag_rate_limit_requests=1,
+        rag_rate_limit_window_seconds=30,
+        rag_engine=test_rag_engine,
+    )
+    transport = httpx.ASGITransport(app=app)
+    headers = {"X-API-Key": "tenant-key"}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        responses = [await client.get("/rag/collections", headers=headers) for _ in range(2)]
+
+    assert all(response.status_code == status.HTTP_200_OK for response in responses)
+
+
+def test_rag_rate_limit_rejects_invalid_configuration():
+    with pytest.raises(ValueError, match="at least 1"):
+        create_rag_router(rate_limit_requests=0)
+    with pytest.raises(ValueError, match="greater than 0"):
+        create_rag_router(rate_limit_requests=1, rate_limit_window_seconds=0)
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_sliding_window_limiter_expires_requests():
+    """A request becomes available again after it leaves the configured window."""
+    from common_framework.api.middleware.security import SlidingWindowRateLimiter
+
+    clock = _FakeClock()
+    limiter = SlidingWindowRateLimiter(max_requests=1, window_seconds=10, clock=clock)
+    assert limiter.check("tenant-a")[0] is True
+    assert limiter.check("tenant-a")[0] is False
+    clock.now += 10.5
+    allowed, remaining, retry_after = limiter.check("tenant-a")
+    assert allowed is True
+    assert remaining == 0
+    assert retry_after == 0
+
+
+def test_sliding_window_limiter_rejects_non_finite_windows():
+    from common_framework.api.middleware.security import SlidingWindowRateLimiter
+
+    for bad in (float("inf"), float("nan"), 0, -1):
+        with pytest.raises(ValueError, match="window_seconds"):
+            SlidingWindowRateLimiter(max_requests=1, window_seconds=bad)
+        with pytest.raises(ValueError, match="rate_limit_window_seconds"):
+            create_rag_router(rate_limit_requests=1, rate_limit_window_seconds=bad)
+
+
+def test_sliding_window_limiter_fails_closed_without_evicting_active_keys():
+    """At capacity, active histories are kept and new keys are denied, not reset."""
+    from common_framework.api.middleware.security import SlidingWindowRateLimiter
+
+    clock = _FakeClock()
+    limiter = SlidingWindowRateLimiter(max_requests=1, window_seconds=10, clock=clock)
+    limiter._max_keys = 2
+    assert limiter.check("active-a")[0] is True
+    assert limiter.check("active-b")[0] is True
+
+    allowed, remaining, retry_after = limiter.check("new-key")
+    assert allowed is False
+    assert retry_after == 10
+    # The active key's quota history was not evicted, so it is still exhausted.
+    assert limiter.check("active-a")[0] is False
+
+    # Once histories expire, capacity is reclaimed and the new key is admitted.
+    clock.now += 10.5
+    assert limiter.check("new-key")[0] is True
+
+
+@pytest.mark.asyncio
+async def test_rag_rate_limit_skips_quota_when_auth_validation_fails(test_rag_engine):
+    """A missing required auth header is rejected before the limiter consumes quota."""
+
+    async def require_custom_header(x_custom: str = Header(...)) -> None:
+        return None
+
+    app = create_app(
+        enable_rag_routes=True,
+        rag_dependencies=[Depends(require_custom_header)],
+        rag_rate_limit_requests=1,
+        rag_rate_limit_window_seconds=30,
+        rag_engine=test_rag_engine,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        rejected = await client.post("/rag/ingest", json={"texts": ["x"]})
+        accepted = await client.post("/rag/ingest", headers={"X-Custom": "ok"}, json={"texts": ["x"]})
+
+    assert rejected.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert accepted.status_code == status.HTTP_201_CREATED
