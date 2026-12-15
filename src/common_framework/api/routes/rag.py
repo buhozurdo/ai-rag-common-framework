@@ -200,7 +200,7 @@ def create_rag_router(
     if rate_limit_requests is not None:
         limiter = SlidingWindowRateLimiter(rate_limit_requests, rate_limit_window_seconds)
 
-        async def enforce_rag_rate_limit(request: Request, response: Response) -> None:
+        def enforce_rag_rate_limit(request: Request, response: Response) -> None:
             if rate_limit_key_func is not None:
                 scope = rate_limit_key_func(request)
                 if not isinstance(scope, str) or not scope:
@@ -216,11 +216,11 @@ def create_rag_router(
                     token = parts[1].strip()
                 elif request.headers.get("x-api-key"):
                     token = request.headers["x-api-key"].strip()
-                scope = (
-                    "key:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
-                    if api_key and token
-                    else "ip:" + (request.client.host if request.client else "unknown")
-                )
+                if api_key and token:
+                    scope = "key:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+                else:
+                    client_host = request.client.host if request.client else "unknown"
+                    scope = "ip:" + client_host
 
             allowed, remaining, retry_after = limiter.check(scope)
             response.headers["X-RateLimit-Limit"] = str(rate_limit_requests)
