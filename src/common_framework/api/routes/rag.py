@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import inspect
 import json
 import logging
-from typing import Any, AsyncIterator, Literal, Optional, Sequence
-from fastapi import APIRouter, Depends, Header, HTTPException, Path as FastAPIPath, Request, status
+import math
+from typing import Any, AsyncIterator, Callable, Literal, Optional, Sequence
+from fastapi import APIRouter, Depends, Header, HTTPException, Path as FastAPIPath, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from common_framework.api.middleware.security import SlidingWindowRateLimiter
 from common_framework.rag.engine import RAGEngine
 
 logger = logging.getLogger("common_framework.api.rag")
@@ -149,13 +153,25 @@ def create_rag_router(
     tags: Optional[Sequence[str]] = None,
     dependencies: Optional[Sequence[Any]] = None,
     api_key: Optional[str] = None,
+    rate_limit_requests: Optional[int] = None,
+    rate_limit_window_seconds: float = 60.0,
+    rate_limit_key_func: Optional[Callable[[Request], str]] = None,
 ) -> APIRouter:
     """Build and return a FastAPI APIRouter configured with standard RAG endpoints.
 
     If an `engine` is passed, it is used directly. Otherwise, the router dynamically checks
     `request.app.state.rag_engine`, or lazily creates a default RAGEngine.
     If `api_key` is provided, requests must supply a matching Bearer or X-API-Key token.
+    When `rate_limit_requests` is set, `/query` and `/ingest` use an in-process
+    sliding window scoped by the configured API key (or client IP without one).
+    Supply `rate_limit_key_func` to resolve a trusted authenticated tenant identity;
+    do not base it on an unvalidated caller-controlled header.
     """
+    if rate_limit_requests is not None and rate_limit_requests < 1:
+        raise ValueError("rate_limit_requests must be at least 1.")
+    if not math.isfinite(rate_limit_window_seconds) or rate_limit_window_seconds <= 0:
+        raise ValueError("rate_limit_window_seconds must be a finite value greater than 0.")
+
     router_tags = list(tags) if tags is not None else ["RAG"]
     deps = list(dependencies) if dependencies is not None else []
 
@@ -181,6 +197,65 @@ def create_rag_router(
 
         deps.append(Depends(verify_rag_api_key))
 
+    rate_limit_dependency = None
+    if rate_limit_requests is not None:
+        limiter = SlidingWindowRateLimiter(rate_limit_requests, rate_limit_window_seconds)
+        # Auth dependencies are declared as parameters of the limiter so FastAPI resolves
+        # them first: if one fails validation (e.g. a missing required header), the
+        # limiter is skipped and the rejected request does not consume quota.
+        auth_guards = list(deps)
+
+        def enforce_rag_rate_limit(request: Request, response: Response, **_auth_guards: Any) -> None:
+            if rate_limit_key_func is not None:
+                scope = rate_limit_key_func(request)
+                if not isinstance(scope, str) or not scope:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Rate limit key resolver must return a non-empty string.",
+                    )
+            else:
+                authorization = request.headers.get("authorization", "")
+                token = ""
+                parts = authorization.split(" ", 1)
+                if len(parts) == 2 and parts[0].lower() == "bearer":
+                    token = parts[1].strip()
+                elif request.headers.get("x-api-key"):
+                    token = request.headers["x-api-key"].strip()
+                if api_key and token:
+                    scope = "key:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+                else:
+                    client_host = request.client.host if request.client else "unknown"
+                    scope = "ip:" + client_host
+
+            allowed, remaining, retry_after = limiter.check(scope)
+            response.headers["X-RateLimit-Limit"] = str(rate_limit_requests)
+            response.headers["X-RateLimit-Remaining"] = str(remaining)
+            if not allowed:
+                retry_seconds = max(1, math.ceil(retry_after))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="RAG API rate limit exceeded.",
+                    headers={
+                        "Retry-After": str(retry_seconds),
+                        "X-RateLimit-Limit": str(rate_limit_requests),
+                        "X-RateLimit-Remaining": "0",
+                    },
+                )
+
+        guard_params = [
+            inspect.Parameter(f"_auth_guard_{index}", inspect.Parameter.KEYWORD_ONLY, default=guard)
+            for index, guard in enumerate(auth_guards)
+        ]
+        base_params = [
+            param
+            for param in inspect.signature(enforce_rag_rate_limit).parameters.values()
+            if param.kind is not inspect.Parameter.VAR_KEYWORD
+        ]
+        enforce_rag_rate_limit.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+            [*base_params, *guard_params]
+        )
+        rate_limit_dependency = Depends(enforce_rag_rate_limit)
+
     router = APIRouter(prefix=prefix, tags=router_tags, dependencies=deps)
 
     def _resolve_engine(request: Request) -> RAGEngine:
@@ -194,6 +269,7 @@ def create_rag_router(
 
     @router.post(
         "/query",
+        dependencies=[rate_limit_dependency] if rate_limit_dependency is not None else None,
         response_model=RAGQueryResponse,
         summary="Query RAG pipeline",
         description="Retrieve relevant context chunks and synthesize an answer using the configured LLM.",
@@ -299,6 +375,7 @@ def create_rag_router(
 
     @router.post(
         "/ingest",
+        dependencies=[rate_limit_dependency] if rate_limit_dependency is not None else None,
         response_model=RAGIngestResponse,
         status_code=status.HTTP_201_CREATED,
         summary="Ingest texts",

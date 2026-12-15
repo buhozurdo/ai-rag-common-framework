@@ -1,5 +1,11 @@
-"""Governance utilities (budgets) for AI RAG Common Framework."""
+"""Governance utilities (audit ledger, budgets) for AI RAG Common Framework."""
 
+from common_framework.governance.audit import (
+    GENESIS_HASH,
+    AuditEntry,
+    AuditLedger,
+    sha256_hex,
+)
 from common_framework.governance.budget import (
     BudgetEnforcer,
     BudgetExceededError,
@@ -8,8 +14,12 @@ from common_framework.governance.budget import (
 )
 
 __all__ = [
+    "AuditEntry",
+    "AuditLedger",
     "BudgetEnforcer",
     "BudgetExceededError",
     "BudgetPolicy",
     "BudgetUsage",
+    "GENESIS_HASH",
+    "sha256_hex",
 ]

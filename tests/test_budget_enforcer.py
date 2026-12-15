@@ -70,3 +70,22 @@ def test_negative_charge_is_rejected():
     enforcer = BudgetEnforcer(BudgetPolicy(max_tokens=10), clock=_Clock())
     with pytest.raises(ValueError):
         enforcer.charge("key-a", tokens=-1)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_cost_is_rejected_without_recording(bad):
+    enforcer = BudgetEnforcer(BudgetPolicy(max_cost_usd=1.0), clock=_Clock())
+    enforcer.charge("key-a", cost_usd=0.5)
+
+    with pytest.raises(ValueError):
+        enforcer.charge("key-a", cost_usd=bad)
+    assert enforcer.usage("key-a").cost_usd == pytest.approx(0.5)
+
+
+def test_decimal_charges_sum_exactly_against_limit():
+    enforcer = BudgetEnforcer(BudgetPolicy(max_cost_usd=0.3), clock=_Clock())
+    enforcer.charge("key-a", cost_usd=0.1)
+    enforcer.charge("key-a", cost_usd=0.2)
+
+    with pytest.raises(BudgetExceededError):
+        enforcer.charge("key-a", cost_usd=0.01)
