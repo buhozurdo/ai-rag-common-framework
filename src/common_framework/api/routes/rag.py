@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -168,8 +169,8 @@ def create_rag_router(
     """
     if rate_limit_requests is not None and rate_limit_requests < 1:
         raise ValueError("rate_limit_requests must be at least 1.")
-    if rate_limit_window_seconds <= 0:
-        raise ValueError("rate_limit_window_seconds must be greater than 0.")
+    if not math.isfinite(rate_limit_window_seconds) or rate_limit_window_seconds <= 0:
+        raise ValueError("rate_limit_window_seconds must be a finite value greater than 0.")
 
     router_tags = list(tags) if tags is not None else ["RAG"]
     deps = list(dependencies) if dependencies is not None else []
@@ -199,8 +200,12 @@ def create_rag_router(
     rate_limit_dependency = None
     if rate_limit_requests is not None:
         limiter = SlidingWindowRateLimiter(rate_limit_requests, rate_limit_window_seconds)
+        # Auth dependencies are declared as parameters of the limiter so FastAPI resolves
+        # them first: if one fails validation (e.g. a missing required header), the
+        # limiter is skipped and the rejected request does not consume quota.
+        auth_guards = list(deps)
 
-        def enforce_rag_rate_limit(request: Request, response: Response) -> None:
+        def enforce_rag_rate_limit(request: Request, response: Response, **_auth_guards: Any) -> None:
             if rate_limit_key_func is not None:
                 scope = rate_limit_key_func(request)
                 if not isinstance(scope, str) or not scope:
@@ -237,6 +242,18 @@ def create_rag_router(
                     },
                 )
 
+        guard_params = [
+            inspect.Parameter(f"_auth_guard_{index}", inspect.Parameter.KEYWORD_ONLY, default=guard)
+            for index, guard in enumerate(auth_guards)
+        ]
+        base_params = [
+            param
+            for param in inspect.signature(enforce_rag_rate_limit).parameters.values()
+            if param.kind is not inspect.Parameter.VAR_KEYWORD
+        ]
+        enforce_rag_rate_limit.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+            [*base_params, *guard_params]
+        )
         rate_limit_dependency = Depends(enforce_rag_rate_limit)
 
     router = APIRouter(prefix=prefix, tags=router_tags, dependencies=deps)

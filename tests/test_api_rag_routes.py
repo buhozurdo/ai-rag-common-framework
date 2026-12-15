@@ -345,17 +345,78 @@ def test_rag_rate_limit_rejects_invalid_configuration():
         create_rag_router(rate_limit_requests=1, rate_limit_window_seconds=0)
 
 
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 def test_sliding_window_limiter_expires_requests():
     """A request becomes available again after it leaves the configured window."""
-    import time
-
     from common_framework.api.middleware.security import SlidingWindowRateLimiter
 
-    limiter = SlidingWindowRateLimiter(max_requests=1, window_seconds=0.02)
+    clock = _FakeClock()
+    limiter = SlidingWindowRateLimiter(max_requests=1, window_seconds=10, clock=clock)
     assert limiter.check("tenant-a")[0] is True
     assert limiter.check("tenant-a")[0] is False
-    time.sleep(0.03)
+    clock.now += 10.5
     allowed, remaining, retry_after = limiter.check("tenant-a")
     assert allowed is True
     assert remaining == 0
     assert retry_after == 0
+
+
+def test_sliding_window_limiter_rejects_non_finite_windows():
+    from common_framework.api.middleware.security import SlidingWindowRateLimiter
+
+    for bad in (float("inf"), float("nan"), 0, -1):
+        with pytest.raises(ValueError, match="window_seconds"):
+            SlidingWindowRateLimiter(max_requests=1, window_seconds=bad)
+        with pytest.raises(ValueError, match="rate_limit_window_seconds"):
+            create_rag_router(rate_limit_requests=1, rate_limit_window_seconds=bad)
+
+
+def test_sliding_window_limiter_fails_closed_without_evicting_active_keys():
+    """At capacity, active histories are kept and new keys are denied, not reset."""
+    from common_framework.api.middleware.security import SlidingWindowRateLimiter
+
+    clock = _FakeClock()
+    limiter = SlidingWindowRateLimiter(max_requests=1, window_seconds=10, clock=clock)
+    limiter._max_keys = 2
+    assert limiter.check("active-a")[0] is True
+    assert limiter.check("active-b")[0] is True
+
+    allowed, remaining, retry_after = limiter.check("new-key")
+    assert allowed is False
+    assert retry_after == 10
+    # The active key's quota history was not evicted, so it is still exhausted.
+    assert limiter.check("active-a")[0] is False
+
+    # Once histories expire, capacity is reclaimed and the new key is admitted.
+    clock.now += 10.5
+    assert limiter.check("new-key")[0] is True
+
+
+@pytest.mark.asyncio
+async def test_rag_rate_limit_skips_quota_when_auth_validation_fails(test_rag_engine):
+    """A missing required auth header is rejected before the limiter consumes quota."""
+
+    async def require_custom_header(x_custom: str = Header(...)) -> None:
+        return None
+
+    app = create_app(
+        enable_rag_routes=True,
+        rag_dependencies=[Depends(require_custom_header)],
+        rag_rate_limit_requests=1,
+        rag_rate_limit_window_seconds=30,
+        rag_engine=test_rag_engine,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        rejected = await client.post("/rag/ingest", json={"texts": ["x"]})
+        accepted = await client.post("/rag/ingest", headers={"X-Custom": "ok"}, json={"texts": ["x"]})
+
+    assert rejected.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert accepted.status_code == status.HTTP_201_CREATED
