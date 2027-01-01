@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file following [Keep 
 ## [Unreleased]
 
 ### Added
+- **Container and Kubernetes deployment (`FEAT-14`):** Multi-stage `Dockerfile` (non-root, `/healthz` health check, `APP_FACTORY` switch), `docker-compose.yml` with an optional pgvector profile, and `deploy/kubernetes/` manifests with startup, liveness and readiness probes, hardened security context and a PodDisruptionBudget. Deployment artifacts are covered by `tests/test_deployment_artifacts.py`.
 - **RAG Rate Limiting (`FEAT-48`):** Optional in-process sliding-window limiter for the RAG `/query` and `/ingest` routes (`create_rag_router(rate_limit_requests=...)`, `create_app(rag_rate_limit_requests=...)`). Quota is scoped by API key (SHA-256 digest of the token) or by client IP when no API key is configured. Pass `rate_limit_key_func` / `rag_rate_limit_key_func` to scope by a trusted authenticated tenant instead. Exceeding the quota returns HTTP 429 with `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining` headers. Unauthenticated requests are rejected before they consume quota.
 - **Security Primitive:** `common_framework.api.middleware.security.SlidingWindowRateLimiter`, thread-safe and bounded to 8192 tracked keys. State is per process; use a shared limiter across workers or hosts.
 
