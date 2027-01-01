@@ -1,0 +1,26 @@
+site_name: AI RAG Common Framework
+site_description: Developer documentation for the AI RAG Common Framework
+repo_url: https://github.com/buhozurdo/ai-rag-common-framework
+docs_dir: docs
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+nav:
+  - Home: index.md
+  - Architecture: architecture.md
+  - Tutorials:
+      - Chatbot with memory and tools: tutorials/01-chatbot.md
+      - MCP server: tutorials/02-mcp-server.md
+      - Enterprise search: tutorials/03-enterprise-search.md
+  - API reference: api-reference.md
+markdown_extensions:
+  - admonition
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - tables
+  - toc:
+      permalink: true
