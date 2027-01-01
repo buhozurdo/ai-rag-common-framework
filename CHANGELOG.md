@@ -6,12 +6,19 @@ All notable changes to this project are documented in this file following [Keep 
 
 ## [Unreleased]
 
+---
+
+## [v1.0.0] - 2027-01-01
+
+First stable release: the API surface frozen in v0.19.0 is now the v1.0 contract. Completes the EPIC-08 "Production GA & Enterprise MVP" scope.
+
 ### Added
-- **Container and Kubernetes deployment (`FEAT-14`):** Multi-stage `Dockerfile` (non-root, `/healthz` health check, `APP_FACTORY` switch), `docker-compose.yml` with an optional pgvector profile, and `deploy/kubernetes/` manifests with startup, liveness and readiness probes, hardened security context and a PodDisruptionBudget. Deployment artifacts are covered by `tests/test_deployment_artifacts.py`.
+- **Container and Kubernetes deployment (`FEAT-14`):** Multi-stage `Dockerfile` (non-root, `/healthz` health check, `APP_FACTORY` switch), `docker-compose.yml` with an optional pgvector profile, and `deploy/kubernetes/` manifests with probes, hardened security context and a PodDisruptionBudget.
+- **Stress certification harness (`TASK-20`):** `benchmarks/stress_test.py` with a reduced CI profile and an opt-in full profile (10,000 requests, 100 concurrent). Reference run: 0 errors, 6.7 MB memory growth. The sub-millisecond latency target is not certified yet and needs production-like hardware.
+- **Developer docs portal (`TASK-21`):** `docs/` with architecture, API reference and three tutorials (chatbot, MCP server, enterprise search), plus `mkdocs.yml`.
+- **Migration guide (`TASK-23`):** `docs/migration-guide.md` covering the move from v0.18 to the 0.27 line and a production adoption blueprint.
 - **RAG Rate Limiting (`FEAT-48`):** Optional in-process sliding-window limiter for the RAG `/query` and `/ingest` routes (`create_rag_router(rate_limit_requests=...)`, `create_app(rag_rate_limit_requests=...)`). Quota is scoped by API key (SHA-256 digest of the token) or by client IP when no API key is configured. Pass `rate_limit_key_func` / `rag_rate_limit_key_func` to scope by a trusted authenticated tenant instead. Exceeding the quota returns HTTP 429 with `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining` headers. Unauthenticated requests are rejected before they consume quota.
 - **Security Primitive:** `common_framework.api.middleware.security.SlidingWindowRateLimiter`, thread-safe and bounded to 8192 tracked keys. State is per process; use a shared limiter across workers or hosts.
-
----
 
 ## [v0.25.1] - 2026-12-06
 
