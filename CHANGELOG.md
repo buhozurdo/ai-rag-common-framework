@@ -12,6 +12,16 @@ All notable changes to this project are documented in this file following [Keep 
 
 ---
 
+## [v1.0.0] - 2027-01-01
+
+First stable release: the API surface frozen in v0.19.0 is now the v1.0 contract. Completes the EPIC-08 "Production GA & Enterprise MVP" scope.
+
+### Added
+- **Container and Kubernetes deployment (`FEAT-14`):** Multi-stage `Dockerfile` (non-root, `/healthz` health check, `APP_FACTORY` switch), `docker-compose.yml` with an optional pgvector profile, and `deploy/kubernetes/` manifests with probes, hardened security context and a PodDisruptionBudget.
+- **Stress certification harness (`TASK-20`):** `benchmarks/stress_test.py` with a reduced CI profile and an opt-in full profile (10,000 requests, 100 concurrent). Reference run: 0 errors, 6.7 MB memory growth. The sub-millisecond latency target is not certified yet and needs production-like hardware.
+- **Developer docs portal (`TASK-21`):** `docs/` with architecture, API reference and three tutorials (chatbot, MCP server, enterprise search), plus `mkdocs.yml`.
+- **Migration guide (`TASK-23`):** `docs/migration-guide.md` covering the move from v0.18 to the 0.27 line and a production adoption blueprint.
+
 ## [v0.25.1] - 2026-12-06
 
 ### Fixed
