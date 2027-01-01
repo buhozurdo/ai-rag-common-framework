@@ -1,0 +1,15 @@
+# Configuración no sensible del servicio. Los secretos van en secret.example.yaml (o en tu gestor de secretos).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-rag-config
+  namespace: ai-rag
+  labels:
+    app.kubernetes.io/name: ai-rag-service
+data:
+  FRAMEWORK_ENV: "production"
+  LOG_LEVEL: "INFO"
+  DEFAULT_LLM_PROVIDER: "gemini"
+  DEFAULT_LLM_MODEL: "gemini-2.5-flash"
+  APP_FACTORY: "common_framework.api.app:create_app"
+  FORWARDED_ALLOW_IPS: "*"

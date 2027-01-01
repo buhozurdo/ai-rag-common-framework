@@ -151,6 +151,24 @@ The [Production Runbook](https://github.com/buhozurdo/ai-rag-common-framework/wi
 
 ---
 
+## Deployment
+
+The repository ships production artifacts for running the API as a container:
+
+| File | Purpose |
+|---|---|
+| `Dockerfile` | Multi-stage build on `python:3.12-slim`. Runs as a non-root user (UID 10001) and exposes a `/healthz` health check. Serves `APP_FACTORY` (default `common_framework.api.app:create_app`). |
+| `docker-compose.yml` | Local or single-host stack. Add `--profile db` to include PostgreSQL with pgvector. |
+| `deploy/kubernetes/` | Namespace, Deployment with startup, liveness and readiness probes, Service, ConfigMap, PodDisruptionBudget and a secret template. |
+
+```bash
+docker build -t ai-rag-service .
+docker run --rm -p 8000:8000 --env-file .env ai-rag-service
+curl http://localhost:8000/healthz
+```
+
+To serve your own application, build on top of the image or set `APP_FACTORY=my_service.main:create_app`. Keep secrets out of the image: provide them at runtime via `--env-file`, Compose `env_file`, or Kubernetes Secrets.
+
 ## Installation options
 
 ```bash
